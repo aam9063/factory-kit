@@ -1,0 +1,168 @@
+"""Command line entry point for the factory kit."""
+import argparse
+import sys
+
+from . import queue, scaffold, work
+from .common import VERSION, FactoryError, print_error
+
+EPILOG = """\
+Set up a project:   init, onboard, render, check, hooks, sync, sync-all, protect
+Automated work:     feature, run, gates, review, ship, go
+Queue and autopilot: queue add|list|pull|run|clear, autopilot, status, stats
+Housekeeping:       runners, abort, prune
+Merging the integration branch into the main branch is never automated.
+"""
+
+
+def add_task_args(p):
+    p.add_argument("--prompt", help="task text")
+    p.add_argument("--prompt-file", help="file with the task text")
+
+
+def add_run_args(p):
+    add_task_args(p)
+    p.add_argument("--runner", help="runner name from runners.conf")
+    p.add_argument("--model", help="model for the implementer")
+    p.add_argument("--attempts", type=int, help="max implement attempts (default max_attempts)")
+    p.add_argument("--timeout", type=int, help="seconds per runner call")
+    p.add_argument("--quiet", action="store_true")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="factory", description="Software Factory kit", epilog=EPILOG,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def project(p):
+        p.add_argument("--project", default=".", help="project path (default: current directory)")
+
+    p = sub.add_parser("init", help="add the factory to a project")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--git-init", action="store_true")
+    p.set_defaults(fn=scaffold.cmd_init)
+
+    for name, fn, helptext in (
+        ("render", scaffold.cmd_render, "re-render the commands block of AGENTS.md"),
+        ("sync", scaffold.cmd_sync, "pull the latest core rules and managed files"),
+        ("onboard", scaffold.cmd_onboard, "print the onboarding prompt"),
+        ("hooks", scaffold.cmd_hooks, "install the git hooks"),
+    ):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("path", nargs="?", default=".")
+        p.set_defaults(fn=fn)
+
+    p = sub.add_parser("sync-all", help="sync every factory project under a folder")
+    p.add_argument("root")
+    p.add_argument("--commit", action="store_true", help="commit each sync on chore/factory-sync-<version>")
+    p.add_argument("--depth", type=int, default=3)
+    p.set_defaults(fn=scaffold.cmd_sync_all)
+
+    p = sub.add_parser("check", help="health check")
+    p.add_argument("path", nargs="?", default=".")
+    p.add_argument("--run", action="store_true", help="execute typecheck, lint, test and arch_check")
+    p.add_argument("--doctor", action="store_true", help="also run gentle-ai doctor")
+    p.add_argument("--timeout", type=int, default=600)
+    p.set_defaults(fn=scaffold.cmd_check)
+
+    p = sub.add_parser("runners", help="show runner commands and whether the tools are installed")
+    project(p)
+    p.set_defaults(fn=scaffold.cmd_runners)
+
+    p = sub.add_parser("protect", help="set branch protection on the remote (dry run unless --apply)")
+    project(p)
+    p.add_argument("--apply", action="store_true")
+    p.set_defaults(fn=scaffold.cmd_protect)
+
+    p = sub.add_parser("gates", help="run the configured gates in a folder")
+    p.add_argument("path", nargs="?", default=".")
+    p.set_defaults(fn=work.cmd_gates)
+
+    p = sub.add_parser("feature", help="create a branch and worktree for a feature")
+    p.add_argument("name")
+    p.add_argument("--base")
+    p.add_argument("--no-setup", action="store_true")
+    project(p)
+    p.set_defaults(fn=work.cmd_feature)
+
+    p = sub.add_parser("run", help="implement a feature headless: runner, gates, fix loop")
+    p.add_argument("name")
+    add_run_args(p)
+    project(p)
+    p.set_defaults(fn=work.cmd_run)
+
+    p = sub.add_parser("review", help="review a feature branch with the reviewer runner")
+    p.add_argument("name")
+    p.add_argument("--high", action="store_true", help="use the high-risk reviewer model")
+    p.add_argument("--runner")
+    p.add_argument("--model")
+    project(p)
+    p.set_defaults(fn=work.cmd_review)
+
+    p = sub.add_parser("ship", help="gates, review, push, PR and (if allowed) merge into the integration branch")
+    p.add_argument("name")
+    p.add_argument("--no-merge", action="store_true")
+    project(p)
+    p.set_defaults(fn=work.cmd_ship)
+
+    p = sub.add_parser("go", help="run + ship, with review cycles")
+    p.add_argument("name")
+    add_run_args(p)
+    p.add_argument("--base")
+    p.add_argument("--no-merge", action="store_true")
+    project(p)
+    p.set_defaults(fn=work.cmd_go)
+
+    p = sub.add_parser("status", help="features and queue")
+    project(p)
+    p.set_defaults(fn=work.cmd_status)
+
+    p = sub.add_parser("abort", help="remove a feature worktree and branch")
+    p.add_argument("name")
+    p.add_argument("--remote", action="store_true", help="also delete the remote branch")
+    project(p)
+    p.set_defaults(fn=work.cmd_abort)
+
+    p = sub.add_parser("prune", help="remove worktrees of merged or abandoned features")
+    project(p)
+    p.set_defaults(fn=work.cmd_prune)
+
+    p = sub.add_parser("queue", help="task queue")
+    p.add_argument("action", choices=["add", "list", "pull", "run", "clear"])
+    p.add_argument("title", nargs="?")
+    add_task_args(p)
+    p.add_argument("--runner")
+    p.add_argument("--model")
+    p.add_argument("--parallel", type=int, default=1)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--label", default="factory", help="issue label for 'pull'")
+    project(p)
+    p.set_defaults(fn=queue.cmd_queue)
+
+    p = sub.add_parser("autopilot", help="loop: pull issues, run the queue, repeat (bounded)")
+    p.add_argument("--max-features", type=int, default=3)
+    p.add_argument("--parallel", type=int, default=1)
+    p.add_argument("--interval", type=int, default=300)
+    p.add_argument("--pull-issues", action="store_true")
+    p.add_argument("--label", default="factory")
+    p.add_argument("--once", action="store_true")
+    project(p)
+    p.set_defaults(fn=queue.cmd_autopilot)
+
+    p = sub.add_parser("stats", help="runner and model statistics")
+    project(p)
+    p.set_defaults(fn=queue.cmd_stats)
+
+    p = sub.add_parser("version")
+    p.set_defaults(fn=lambda a: print(VERSION))
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        args.fn(args)
+    except FactoryError as error:
+        print_error(str(error))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

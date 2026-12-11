@@ -1,0 +1,26 @@
+#!/bin/sh
+# Factory pre-push guard (managed by the factory kit, overwritten by `factory sync`).
+# Blocks direct pushes to the main branch and non-fast-forward pushes to protected branches.
+# You merge the integration branch into main yourself: use GitHub, or FACTORY_ALLOW_MAIN=1 git push.
+conf=factory.project.conf
+get() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$conf" 2>/dev/null | head -n1; }
+main=$(get main_branch); main=${main:-main}
+integ=$(get integration_branch)
+zero=0000000000000000000000000000000000000000
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  branch=${remote_ref#refs/heads/}
+  if [ "$branch" = "$main" ] && [ "$FACTORY_ALLOW_MAIN" != "1" ]; then
+    echo "factory: direct pushes to '$main' are blocked. Merging into '$main' is a human decision (FACTORY_ALLOW_MAIN=1)." >&2
+    exit 1
+  fi
+  if [ "$branch" = "$main" ] || { [ -n "$integ" ] && [ "$branch" = "$integ" ]; }; then
+    if [ "$remote_sha" != "$zero" ] && [ "$local_sha" != "$zero" ]; then
+      if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+        echo "factory: non-fast-forward push to '$branch' is blocked." >&2
+        exit 1
+      fi
+    fi
+  fi
+done
+exit 0

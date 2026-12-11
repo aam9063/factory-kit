@@ -1,0 +1,101 @@
+# 06. Automation
+
+Everything the factory can do without you, and the one thing it never does: **merging the integration branch into the main branch is always yours.**
+
+## The pipeline
+
+```
+factory go <feature> --prompt "..."
+
+  create worktree + branch feat/<feature> from the integration branch (dev)
+  -> implementer runs headless in the worktree        (runner_implement)
+  -> gates run (typecheck, lint, test, arch_check)    deterministic, no LLM
+     fail? the failure output goes back to the implementer, up to max_attempts
+  -> sync with dev (rebase), gates again
+  -> RDD assessment (Gentle AI)                       risk: high / not high / unknown
+  -> reviewer runs on the diff                        (runner_review), ends with VERDICT
+     FAIL? the review goes back to the implementer, up to max_review_cycles
+  -> push branch, open PR into dev                    (gh)
+  -> wait for CI checks                               (ci_wait)
+  -> merge into dev, delete branch and worktree       (automerge = dev)
+```
+
+If anything fails, it stops where it is and tells you the state with `factory status`. Nothing past the failing step happens.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `factory feature NAME` | Branch + worktree from the integration branch, runs `setup` |
+| `factory run NAME --prompt TEXT` | Implement headless, run gates, feed failures back (no push) |
+| `factory gates [path]` | Run the configured gates in a folder |
+| `factory review NAME [--high]` | Review a feature branch and print the verdict |
+| `factory ship NAME [--no-merge]` | Gates, RDD, review, push, PR, CI wait, merge into dev |
+| `factory go NAME --prompt TEXT` | `run` + `ship` with review cycles |
+| `factory queue add "title" [--prompt TEXT]` | Add a task to the queue |
+| `factory queue pull [--label factory]` | Turn open GitHub issues with that label into queue items |
+| `factory queue run [--parallel N] [--limit N]` | Process the queue, one worktree per feature |
+| `factory autopilot [--pull-issues] [--max-features N] [--once]` | Loop: pull issues, run the queue, wait, repeat. Bounded |
+| `factory status` / `stats` | Features and queue / runner and model statistics |
+| `factory abort NAME` / `prune` | Remove a feature / remove merged ones |
+| `factory runners` | Show runner commands and which tools are installed |
+| `factory hooks` | Install the git hooks |
+| `factory protect [--apply]` | Branch protection on the remote (dry run by default) |
+| `factory sync-all ROOT [--commit]` | Sync every factory project under a folder |
+
+Create the file `.factory/STOP` while autopilot is running to make it stop after the current batch.
+
+## Safety model
+
+The automation is allowed to merge into `integration_branch` only. These guards are independent of each other:
+
+1. **Agents cannot publish.** The headless Claude runner has `git push`, `git merge`, `git rebase`, `gh`, `--no-verify` and checkouts of protected branches in its deny list. Delivery is done by `factory ship`, not by the agent.
+2. **`ship` refuses to merge into the main branch.** It merges only when the PR base equals `integration_branch` and differs from `main_branch`, and it asks GitHub what the PR really targets right before merging.
+3. **Git hooks** (`.githooks/pre-push`) block pushes to the main branch and non-fast-forward pushes to main and the integration branch. You override with `FACTORY_ALLOW_MAIN=1`. A `commit-msg` hook enforces Conventional Commits.
+4. **Gates are mandatory.** No `test` gate configured means nothing ships.
+5. **High risk stops by default.** If RDD flags the change as high risk, or its assessment fails, `ship` opens the PR and waits for you (`high_risk = stop`). Set `high_risk = review` to let the stronger reviewer (`model_review_high`) decide instead.
+6. **Failure budget.** `max_attempts` per feature and `max_review_cycles`. After that it stops and reports. `autopilot` has `--max-features`.
+7. **CI and branch protection** (`factory protect`) add server-side checks.
+
+Limits you should know:
+
+- `gh` runs with **your** GitHub identity. Server-side protection cannot tell the factory from you. If you want a hard wall, give the factory a separate machine user or token that has no right to merge into main.
+- The hooks stop accidents, not a determined `--no-verify`. The runner deny list covers the agent, not you.
+- Reviews by an LLM are a filter, not a guarantee. `automerge = off` is one line away.
+
+## Setup checklist
+
+1. `gh auth login`, and the repo needs a remote called `origin`.
+2. Create `dev` and push both branches (`FACTORY_ALLOW_MAIN=1 git push origin main`, then `git push origin dev`).
+3. Fill `setup`, `typecheck`, `lint`, `test` and `gates` in `factory.project.conf`.
+4. Edit `.github/workflows/factory-gates.yml` to install your toolchain (Node, pnpm, Python). The job is named `gates`.
+5. `factory runners` and compare each command with `<tool> --help`. Fix flags in `~/.factory/runners.conf`.
+6. Optional: `factory protect` (dry run), then `factory protect --apply`.
+7. Try it: `factory go hello --prompt "add a hello endpoint" --no-merge`, read the PR, then drop `--no-merge`.
+
+## Runners
+
+`runners.conf` maps a name to a shell command with placeholders (`{prompt_file}`, `{model}`, `{allowed_tools}`, `{disallowed_tools}`). The defaults for `claude`, `claude-review`, `codex` and `pi` are best guesses from the tools' documentation, **not verified** on your machine. Override any of them in `~/.factory/runners.conf` or `<project>/.factory/runners.conf`.
+
+A new runner is one line. It must read the prompt from `{prompt_file}`, work in the current directory, and exit non-zero on failure. The implementer must end with `RESULT: DONE|PARTIAL|BLOCKED`. The reviewer must end with `VERDICT: PASS|FAIL|NEEDS_HUMAN`.
+
+To use DeepSeek through Pi for implementation and Claude for review:
+
+```
+runner_implement = pi
+model_implement = deepseek-v4-flash
+runner_review = claude-review
+model_review = claude-sonnet-5-5
+model_review_high = claude-opus-5-5
+```
+
+## Where things are stored
+
+- `<project>.worktrees/<feature>/`: the worktrees, next to the project.
+- `.factory/features/*.json`, `.factory/queue/*.json`: state. Git-ignored.
+- `.factory/runs/<feature>/`: every prompt and log of every run. Git-ignored.
+- `.factory/runs.jsonl`: one line per run, used by `factory stats`.
+
+## Testing the kit itself
+
+`python3 tests/smoke_test.py` runs 49 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.

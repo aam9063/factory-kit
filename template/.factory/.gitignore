@@ -1,0 +1,6 @@
+# Local factory state (never commit)
+features/
+queue/
+runs/
+runs.jsonl
+STOP

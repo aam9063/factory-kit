@@ -1,0 +1,751 @@
+"""Automated work: worktrees, headless runs, gates, review, ship (push, PR, merge into the integration branch)."""
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import threading
+import time
+from contextlib import nullcontext
+from pathlib import Path
+
+from .common import (
+    FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, read_conf, run,
+    run_dir, save_state, say, slugify, stamp, tail, wait_seconds,
+)
+from .scaffold import load_runners
+
+MAX_DIFF = 200_000
+BASE_ALLOWED = [
+    "Edit", "Write", "MultiEdit",
+    "Bash(git add:*)", "Bash(git commit:*)", "Bash(git status:*)", "Bash(git diff:*)",
+    "Bash(git log:*)", "Bash(git show:*)", "Bash(git restore:*)", "Bash(git blame:*)",
+    "Bash(ls:*)", "Bash(mkdir:*)", "Bash(mv:*)",
+]
+BASE_DISALLOWED = [
+    "Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(git reset --hard:*)",
+    "Bash(git commit --no-verify:*)", "Bash(git commit -n:*)", "Bash(gh:*)",
+]
+COMMAND_GATE_KEYS = ["build", "typecheck", "lint", "test", "e2e", "arch_check", "seed"]
+
+
+# ---------------------------------------------------------------- git helpers
+
+def rev_exists(ref, cwd):
+    return git("rev-parse", "--verify", "--quiet", ref, cwd=cwd).returncode == 0
+
+
+def is_ancestor(older, newer, cwd):
+    return git("merge-base", "--is-ancestor", older, newer, cwd=cwd).returncode == 0
+
+
+def commits_ahead(cwd, ref):
+    result = git("rev-list", "--count", f"{ref}..HEAD", cwd=cwd)
+    return int(result.stdout.strip() or 0)
+
+
+def is_dirty(cwd):
+    return bool(git("status", "--porcelain", cwd=cwd).stdout.strip())
+
+
+def base_ref(root, conf, base):
+    """The freshest ref for the base branch: the remote-tracking one when it is ahead of the local one."""
+    remote = cv(conf, "remote")
+    git("fetch", remote, base, "--quiet", cwd=root)
+    local = rev_exists(f"refs/heads/{base}", root)
+    remote_ref = f"refs/remotes/{remote}/{base}"
+    remote_ok = rev_exists(remote_ref, root)
+    if local and remote_ok:
+        if is_ancestor(f"refs/heads/{base}", remote_ref, root):
+            return f"{remote}/{base}"
+        if is_ancestor(remote_ref, f"refs/heads/{base}", root):
+            return base
+        raise FactoryError(f"local '{base}' and '{remote}/{base}' have diverged. Resolve that first.")
+    if remote_ok:
+        return f"{remote}/{base}"
+    if local:
+        return base
+    raise FactoryError(f"base branch '{base}' does not exist. Create it first (git branch {base}) and push it.")
+
+
+def default_base(conf):
+    return cv(conf, "integration_branch") or cv(conf, "main_branch")
+
+
+def worktrees_root(root, conf):
+    custom = cv(conf, "worktrees_dir")
+    return Path(custom).expanduser() if custom else root.parent / f"{root.name}.worktrees"
+
+
+def guard_feature_branch(branch, conf):
+    protected = {cv(conf, "main_branch"), cv(conf, "integration_branch")} - {""}
+    if branch in protected:
+        raise FactoryError(f"refusing to operate on protected branch '{branch}'")
+
+
+# ---------------------------------------------------------------- features
+
+def create_feature(root, conf, name, base=None, setup=True, lock=None, title=None, task=None, issue=None):
+    slug = slugify(name)
+    state = load_state(root, slug)
+    if state and Path(state["worktree"]).exists():
+        return state
+    base = base or default_base(conf)
+    branch = f"feat/{slug}"
+    guard_feature_branch(branch, conf)
+    worktree = worktrees_root(root, conf) / slug
+    with (lock or nullcontext()):
+        ref = base_ref(root, conf, base)
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        result = git("worktree", "add", "-b", branch, str(worktree), ref, cwd=root)
+        if result.returncode != 0:
+            if rev_exists(f"refs/heads/{branch}", root):
+                result = git("worktree", "add", str(worktree), branch, cwd=root)
+            if result.returncode != 0:
+                raise FactoryError(f"could not create worktree: {result.stderr.strip()}")
+    setup_cmd = cv(conf, "setup")
+    if setup and setup_cmd:
+        res = run(setup_cmd, cwd=worktree)
+        if res.returncode != 0:
+            raise FactoryError(f"setup failed in worktree ({setup_cmd}):\n{tail(res.stdout + res.stderr, 15)}")
+    state = {
+        "name": slug, "title": title or name, "branch": branch, "base": base, "worktree": str(worktree),
+        "status": "created", "created": now(), "task": task or "", "issue": issue, "pr_url": None,
+    }
+    save_state(root, slug, state)
+    return state
+
+
+def require_state(root, name):
+    state = load_state(root, slugify(name))
+    if not state:
+        raise FactoryError(f"unknown feature '{name}'. Create it with: factory feature {name}")
+    if not Path(state["worktree"]).exists():
+        raise FactoryError(f"worktree for '{name}' is gone ({state['worktree']})")
+    return state
+
+
+def cleanup_feature(root, conf, state, delete_remote=False):
+    worktree = state["worktree"]
+    if Path(worktree).exists():
+        git("worktree", "remove", "--force", worktree, cwd=root)
+    git("branch", "-D", state["branch"], cwd=root)
+    if delete_remote:
+        git("push", cv(conf, "remote"), "--delete", state["branch"], cwd=root)
+    git("worktree", "prune", cwd=root)
+
+
+# ---------------------------------------------------------------- headless runs
+
+def allowed_tools(conf):
+    tools = list(BASE_ALLOWED)
+    for key in COMMAND_GATE_KEYS:
+        command = conf.get(key, "").strip()
+        if command:
+            tools.append(f"Bash({command}:*)")
+    tools += [t.strip() for t in conf.get("allowed_extra", "").split(";") if t.strip()]
+    return tools
+
+
+def disallowed_tools(conf):
+    tools = list(BASE_DISALLOWED)
+    for branch in {cv(conf, "main_branch"), cv(conf, "integration_branch")} - {""}:
+        tools += [f"Bash(git checkout {branch}:*)", f"Bash(git switch {branch}:*)"]
+    return tools
+
+
+def build_command(root, conf, runner, model, prompt_file):
+    runners = load_runners(root)
+    if runner not in runners:
+        raise FactoryError(f"runner '{runner}' not defined. See: factory runners")
+    template = runners[runner]
+    if not model:
+        template = re.sub(r"\s*--model\s+\{model\}", "", template)
+    mapping = {
+        "prompt_file": shlex.quote(str(prompt_file)),
+        "model": shlex.quote(model) if model else "",
+        "allowed_tools": shlex.quote(",".join(allowed_tools(conf))),
+        "disallowed_tools": shlex.quote(",".join(disallowed_tools(conf))),
+    }
+    return re.sub(r"\{(\w+)\}", lambda m: mapping.get(m.group(1), m.group(0)), template)
+
+
+def run_logged(command, cwd, log_path, timeout, quiet=False):
+    """Run a shell command, stream and save its output. Returns (returncode, output, seconds, timed_out)."""
+    start = time.time()
+    flag = {"timeout": False}
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    process = subprocess.Popen(
+        command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+    )
+
+    def kill():
+        flag["timeout"] = True
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    timer = threading.Timer(timeout, kill)
+    timer.start()
+    chunks = []
+    try:
+        with open(log_path, "w") as log:
+            for line in process.stdout:
+                chunks.append(line)
+                log.write(line)
+                log.flush()
+                if not quiet:
+                    print(line, end="", flush=True)
+        code = process.wait()
+    finally:
+        timer.cancel()
+    return (124 if flag["timeout"] else code), "".join(chunks), wait_seconds(start), flag["timeout"]
+
+
+def parse_result(text):
+    found = re.findall(r"^\s*RESULT:\s*(DONE|PARTIAL|BLOCKED)\b", text, re.M)
+    return found[-1] if found else None
+
+
+def compose_implement_prompt(conf, state, task, feedback):
+    protected = ", ".join(sorted({cv(conf, "main_branch"), cv(conf, "integration_branch")} - {""}))
+    parts = [
+        f"""You are running inside the Software Factory, unattended, in an isolated git worktree.
+Branch: {state['branch']} (based on {state['base']}). Protected branches: {protected}.
+Follow AGENTS.md and the ODD protocol.
+
+## Task
+
+{task.strip()}
+
+## Rules for this automated run
+
+- Work only inside this worktree.
+- Commit each work unit on this branch with a Conventional Commit message, tests and docs together with the behavior. Leave the worktree clean when you finish.
+- Do not push, open pull requests, merge, rebase, or check out protected branches. The factory delivers the branch after the gates and the review pass.
+- Verify with the project commands listed in AGENTS.md and record the evidence in the ODD feature document Log (odd/tasks/{state['name']}.md) when the work is large.
+- If something is risky, irreversible, product-ambiguous or needs credentials, stop that part, record the open decision in the Log, and finish the rest.
+- Your final message must end with one line: RESULT: DONE, RESULT: PARTIAL or RESULT: BLOCKED, followed by a three-line summary.""",
+    ]
+    if feedback:
+        parts.append("## Feedback from the previous attempt (fix this first)\n\n" + feedback)
+    return "\n\n".join(parts) + "\n"
+
+
+def implement(root, conf, state, task, feedback="", runner=None, model=None, timeout=None, quiet=False):
+    runner = runner or cv(conf, "runner_implement")
+    model = model if model is not None else cv(conf, "model_implement")
+    timeout = int(timeout or cv(conf, "timeout"))
+    worktree = Path(state["worktree"])
+    folder = run_dir(root, state["name"])
+    label = stamp()
+    prompt_file = folder / f"{label}-implement.prompt.md"
+    prompt_file.write_text(compose_implement_prompt(conf, state, task, feedback))
+    command = build_command(root, conf, runner, model, prompt_file)
+    say(f"  [{state['name']}] implement with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
+    code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-implement.log", timeout, quiet)
+    result = parse_result(output)
+    ahead = commits_ahead(worktree, base_ref(root, conf, state["base"]))
+    dirty = is_dirty(worktree)
+    log_run(root, {
+        "kind": "implement", "feature": state["name"], "runner": runner, "model": model, "rc": code,
+        "seconds": seconds, "result": result, "ahead": ahead, "timed_out": timed_out,
+    })
+    return {"rc": code, "result": result, "ahead": ahead, "dirty": dirty, "timed_out": timed_out, "output": output}
+
+
+# ---------------------------------------------------------------- gates
+
+def run_gates(cwd, conf, timeout=1800):
+    names = [g.strip() for g in cv(conf, "gates").split(",") if g.strip()]
+    results = []
+    for name in names:
+        command = conf.get(name, "").strip()
+        if not command:
+            continue
+        start = time.time()
+        try:
+            res = run(command, cwd=cwd, timeout=timeout)
+            code, out = res.returncode, res.stdout + res.stderr
+        except subprocess.TimeoutExpired:
+            code, out = 124, f"timed out after {timeout}s"
+        results.append({"gate": name, "cmd": command, "rc": code, "seconds": wait_seconds(start), "tail": tail(out, 40)})
+    if not any(r["gate"] == "test" for r in results):
+        results.append({"gate": "(config)", "cmd": "", "rc": 1, "seconds": 0, "tail": "No test gate configured. Refusing to treat unverified work as verified."})
+    return all(r["rc"] == 0 for r in results), results
+
+
+def gates_failure_text(results):
+    parts = []
+    for r in results:
+        if r["rc"] != 0:
+            parts.append(f"### {r['gate']}: `{r['cmd']}` exited {r['rc']}\n```\n{r['tail'][-3000:]}\n```")
+    return "\n\n".join(parts)
+
+
+def gates_table(results):
+    lines = ["| Gate | Command | Result | Seconds |", "|---|---|---|---|"]
+    for r in results:
+        lines.append(f"| {r['gate']} | `{r['cmd']}` | {'pass' if r['rc'] == 0 else 'FAIL'} | {r['seconds']} |")
+    return "\n".join(lines)
+
+
+def cmd_gates(args):
+    root = main_root(args.path)
+    conf = read_conf(root)
+    cwd = Path(args.path).expanduser().resolve()
+    ok, results = run_gates(cwd, conf)
+    for r in results:
+        print(f"  {'ok  ' if r['rc'] == 0 else 'FAIL'}  {r['gate']}: {r['cmd']}")
+        if r["rc"] != 0:
+            print("        " + r["tail"].replace("\n", "\n        "))
+    print("\nGates passed." if ok else "\nGates failed.")
+    raise SystemExit(0 if ok else 1)
+
+
+# ---------------------------------------------------------------- build loop
+
+def build_feature(root, conf, state, task, feedback="", runner=None, model=None, attempts=None, timeout=None, quiet=False):
+    """Implement, run the gates, and feed failures back to the implementer within the failure budget."""
+    attempts = int(attempts or cv(conf, "max_attempts"))
+    worktree = Path(state["worktree"])
+    for attempt in range(1, attempts + 1):
+        state["status"] = "implementing"
+        state["attempts"] = state.get("attempts", 0) + 1
+        save_state(root, state["name"], state)
+        outcome = implement(root, conf, state, task, feedback, runner, model, timeout, quiet)
+        if outcome["rc"] != 0:
+            reason = "timed out" if outcome["timed_out"] else f"runner exited {outcome['rc']}"
+            state.update(status="failed", note=f"implement attempt {attempt}: {reason}")
+            save_state(root, state["name"], state)
+            return False
+        if outcome["result"] == "BLOCKED":
+            state.update(status="blocked", note="implementer reported RESULT: BLOCKED. See the feature Log.")
+            save_state(root, state["name"], state)
+            return False
+        problems = []
+        if outcome["dirty"]:
+            problems.append("The worktree has uncommitted changes. Commit every work unit (Conventional Commits) and leave the tree clean.")
+        if outcome["ahead"] == 0:
+            problems.append("No commits were made on the feature branch.")
+        start = time.time()
+        ok, results = run_gates(worktree, conf)
+        log_run(root, {"kind": "gates", "feature": state["name"], "ok": ok, "seconds": wait_seconds(start)})
+        if not ok:
+            problems.append("The gates failed:\n\n" + gates_failure_text(results))
+        if not problems:
+            state.update(status="implemented", gates=results, note=f"implemented in {attempt} attempt(s)")
+            save_state(root, state["name"], state)
+            return True
+        feedback = f"Attempt {attempt} of {attempts} did not pass.\n\n" + "\n\n".join(problems)
+        say(f"  [{state['name']}] attempt {attempt} did not pass, retrying" if attempt < attempts else f"  [{state['name']}] attempt {attempt} did not pass", quiet)
+    state.update(status="failed", note=f"gates or commits still failing after {attempts} attempts")
+    save_state(root, state["name"], state)
+    return False
+
+
+# ---------------------------------------------------------------- review
+
+REVIEW_PROMPT = """You are the reviewer in an automated software factory. Review the change below.
+You cannot edit files. Do not try to.
+
+Check, in this order:
+1. Every spec or acceptance criterion in the feature document (if there is one) has evidence in its Log. With no feature document, judge the commits against the task.
+2. The change does what the task asks and nothing unrelated.
+3. The hard constraints in AGENTS.md: no disabled checks, no type escape hatches, no history-narrating comments, the reference example conventions.
+4. Tests cover the behavior and are meaningful, not tautological.
+5. Risks: security, data loss, migrations, auth, concurrency, performance.
+
+Report findings as a list with severity (blocker, major, minor) and file references.
+Finish with exactly one last line, in one of these forms:
+VERDICT: PASS
+VERDICT: FAIL
+VERDICT: NEEDS_HUMAN
+Use PASS when there are no blockers or majors. Use FAIL when there are blockers or majors the implementer can fix. Use NEEDS_HUMAN when a product decision or credentials are needed, or you cannot judge.
+"""
+
+
+def parse_verdict(text):
+    found = re.findall(r"^\s*VERDICT:\s*(PASS|FAIL|NEEDS_HUMAN)\s*$", text, re.M)
+    return found[-1] if found else "NEEDS_HUMAN"
+
+
+def compose_review_prompt(state, bref, results):
+    worktree = state["worktree"]
+    diff = git("diff", f"{bref}...HEAD", cwd=worktree).stdout
+    note = ""
+    if len(diff) > MAX_DIFF:
+        diff, note = diff[:MAX_DIFF], "\n[diff truncated at 200000 characters]\n"
+    commits = git("log", "--oneline", f"{bref}..HEAD", cwd=worktree).stdout.strip()
+    docs = ""
+    changed = git("diff", "--name-only", f"{bref}...HEAD", "--", "odd/tasks", cwd=worktree).stdout.split()
+    for rel in changed:
+        path = Path(worktree) / rel
+        if path.exists():
+            docs += f"\n### {rel}\n\n{path.read_text()[:20000]}\n"
+    return (
+        REVIEW_PROMPT
+        + f"\n## Task\n\n{state.get('task') or state.get('title')}\n"
+        + f"\n## Commits\n\n{commits}\n"
+        + (f"\n## Feature documents\n{docs}" if docs else "\n## Feature documents\n\n(none changed)\n")
+        + f"\n## Gate results\n\n{gates_table(results)}\n"
+        + f"\n## Diff against {bref}\n\n```diff\n{diff}\n```{note}"
+    )
+
+
+def review_feature(root, conf, state, bref, results, high=False, runner=None, model=None, quiet=False):
+    runner = runner or cv(conf, "runner_review")
+    if model is None:
+        model = (cv(conf, "model_review_high") or cv(conf, "model_review")) if high else cv(conf, "model_review")
+    worktree = Path(state["worktree"])
+    folder = run_dir(root, state["name"])
+    label = stamp()
+    prompt_file = folder / f"{label}-review.prompt.md"
+    prompt_file.write_text(compose_review_prompt(state, bref, results))
+    command = build_command(root, conf, runner, model, prompt_file)
+    say(f"  [{state['name']}] review with runner '{runner}'" + (f", model {model}" if model else "") + (" (high risk)" if high else ""), quiet)
+    code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-review.md", int(cv(conf, "timeout")), True)
+    verdict = parse_verdict(output) if code == 0 else "NEEDS_HUMAN"
+    head = git("rev-parse", "HEAD", cwd=worktree).stdout.strip()
+    log_run(root, {"kind": "review", "feature": state["name"], "runner": runner, "model": model, "rc": code, "seconds": seconds, "verdict": verdict})
+    return {"verdict": verdict, "text": output, "sha": head, "model": model, "runner": runner}
+
+
+# ---------------------------------------------------------------- RDD
+
+def rdd_assess(conf, worktree, bref):
+    """Ask Gentle AI's RDD classifier. None: not used. due=None: assessment failed (treated as high risk)."""
+    if not is_on(conf, "use_rdd") or not has("gentle-ai"):
+        return None
+    res = run(["gentle-ai", "review", "assess", "--cwd", str(worktree), "--agent", cv(conf, "rdd_agent"),
+               "--base-ref", bref, "--committed-only", "--json"], cwd=worktree)
+    try:
+        data = json.loads(res.stdout)
+    except (ValueError, TypeError):
+        return {"due": None, "reason": "assessment output was not JSON"}
+    due = data.get("review_due")
+    if not isinstance(due, bool):
+        return {"due": None, "reason": "assessment had no review_due field"}
+    return {"due": due, "reason": str(data.get("review_due_reason", ""))}
+
+
+# ---------------------------------------------------------------- ship
+
+def gh_json(args, cwd):
+    res = run(["gh", *args], cwd=cwd)
+    if res.returncode != 0:
+        raise FactoryError(f"gh {' '.join(args[:2])} failed: {res.stderr.strip() or res.stdout.strip()}")
+    try:
+        return json.loads(res.stdout or "null")
+    except ValueError:
+        return None
+
+
+def compose_pr(root, conf, state, results, review, risk, bref):
+    worktree = state["worktree"]
+    commits = git("log", "--format=- %h %s", f"{bref}..HEAD", cwd=worktree).stdout.strip()
+    changed = git("diff", "--name-only", f"{bref}...HEAD", cwd=worktree).stdout.split()
+    fm = conf.get("feature_map", "docs/feature-map.md")
+    docs = [c for c in changed if c.startswith("odd/tasks/")]
+    constraint = any("Proposed constraint" in (Path(worktree) / d).read_text() for d in docs if (Path(worktree) / d).exists())
+    first = (state.get("task") or state.get("title")).strip().splitlines()[0][:72]
+    title = first if re.match(r"^[a-z]+(\([^)]+\))?!?: ", first) else f"feat: {first}"
+    risk_line = "RDD not used" if risk is None else (
+        "RDD assessment failed (treated as high risk)" if risk["due"] is None else
+        ("high risk" if risk["due"] else "not high risk") + (f" ({risk['reason']})" if risk["reason"] else ""))
+    review_block = "Review skipped (review = off)." if review is None else (
+        f"Verdict: **{review['verdict']}** (runner {review['runner']}, model {review['model'] or 'default'})\n\n"
+        f"<details><summary>Reviewer notes</summary>\n\n{review['text'].strip()[:4000]}\n\n</details>")
+    body = f"""## What and why
+
+{(state.get('task') or state.get('title')).strip()[:1500]}
+
+Commits:
+{commits}
+
+## How it was verified
+
+{gates_table(results)}
+
+## Review
+
+{review_block}
+
+## Risk
+
+{risk_line}
+
+## Checklist
+
+- Feature Map updated: {'yes' if fm in changed else 'not in this change'}
+- Feature document: {', '.join(docs) if docs else 'none (small change)'}
+- New constraint proposed: {'yes, see the feature Log' if constraint else 'no'}
+{('Refs #' + str(state['issue'])) if state.get('issue') else ''}
+
+---
+Opened by `factory ship` (feature `{state['name']}`). Merging the integration branch into `{cv(conf, 'main_branch')}` is a human decision.
+"""
+    return title, body
+
+
+def wait_for_ci(url, cwd, timeout):
+    res = run(["gh", "pr", "checks", url, "--watch"], cwd=cwd, timeout=timeout)
+    text = (res.stdout + res.stderr).lower()
+    if res.returncode == 0:
+        return True, "checks passed"
+    if "no checks reported" in text:
+        return True, "no CI checks reported, relying on local gates"
+    return False, tail(res.stdout + res.stderr, 10)
+
+
+def finish(root, state, status, message, **extra):
+    state.update(status=status, note=message, **extra)
+    save_state(root, state["name"], state)
+    return {"status": status, "message": message, "pr_url": state.get("pr_url"), **extra}
+
+
+def ship_feature(root, conf, name, merge=True, quiet=False):
+    state = require_state(root, name)
+    worktree = Path(state["worktree"])
+    branch, base = state["branch"], state["base"]
+    main, integ, remote = cv(conf, "main_branch"), cv(conf, "integration_branch"), cv(conf, "remote")
+    guard_feature_branch(branch, conf)
+    if is_dirty(worktree):
+        raise FactoryError("the worktree has uncommitted changes. Commit them (or discard them) before shipping.")
+
+    say(f"  [{state['name']}] sync with {base}", quiet)
+    bref = base_ref(root, conf, base)
+    if not is_ancestor(bref, "HEAD", worktree):
+        if git("rebase", bref, cwd=worktree).returncode != 0:
+            git("rebase", "--abort", cwd=worktree)
+            return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Resolve them in {worktree} and run ship again.")
+    if commits_ahead(worktree, bref) == 0:
+        raise FactoryError("no commits to ship on this branch")
+
+    say(f"  [{state['name']}] gates", quiet)
+    ok, results = run_gates(worktree, conf)
+    state["gates"] = results
+    if not ok:
+        return finish(root, state, "gates-failed", "gates failed:\n" + gates_failure_text(results))
+
+    risk = rdd_assess(conf, worktree, bref)
+    high = risk is not None and risk["due"] is not False
+    policy = cv(conf, "high_risk")
+    head = git("rev-parse", "HEAD", cwd=worktree).stdout.strip()
+
+    review = None
+    needs_human = False
+    if is_on(conf, "review") and not (high and policy == "stop"):
+        previous = state.get("review")
+        if previous and previous.get("sha") == head and previous.get("verdict") == "PASS":
+            review = previous
+        else:
+            review = review_feature(root, conf, state, bref, results, high=high, quiet=quiet)
+            state["review"] = {k: review[k] for k in ("verdict", "sha", "model", "runner")}
+            state["review_text"] = review["text"][-6000:]
+            save_state(root, state["name"], state)
+        if review["verdict"] == "FAIL":
+            return finish(root, state, "review-failed", review["text"][-6000:])
+        if review["verdict"] == "NEEDS_HUMAN":
+            needs_human = True
+    if high and policy == "stop":
+        needs_human = True
+
+    if not has("gh"):
+        return finish(root, state, "ready", "gates and review passed, but gh is not installed. Push the branch and open the PR yourself.")
+    if git("remote", "get-url", remote, cwd=root).returncode != 0:
+        return finish(root, state, "ready", f"gates and review passed, but there is no git remote '{remote}'.")
+
+    say(f"  [{state['name']}] push and PR", quiet)
+    push = git("push", "-u", "--force-with-lease", remote, branch, cwd=worktree)
+    if push.returncode != 0:
+        raise FactoryError("push failed: " + push.stderr.strip())
+    existing = gh_json(["pr", "list", "--head", branch, "--state", "open", "--json", "url,baseRefName"], root) or []
+    if existing:
+        url = existing[0]["url"]
+    else:
+        title, body = compose_pr(root, conf, state, results, review, risk, bref)
+        body_file = run_dir(root, state["name"]) / f"{stamp()}-pr-body.md"
+        body_file.write_text(body)
+        created = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title, "--body-file", str(body_file)], cwd=root)
+        if created.returncode != 0:
+            raise FactoryError("gh pr create failed: " + (created.stderr.strip() or created.stdout.strip()))
+        url = created.stdout.strip().splitlines()[-1]
+    state["pr_url"] = url
+    save_state(root, state["name"], state)
+
+    if needs_human:
+        reason = "RDD flagged high risk" if high else "the reviewer asked for a human"
+        return finish(root, state, "needs-human", f"PR opened, not merged: {reason}.", pr_url=url)
+
+    review_ok = (review is not None and review["verdict"] == "PASS") or (review is None and not is_on(conf, "review") and not high)
+    allowed = bool(merge and cv(conf, "automerge") == "dev" and integ and base == integ and base != main and review_ok)
+    if not allowed:
+        why = "automerge is off, or the PR does not target the integration branch, or --no-merge was given"
+        return finish(root, state, "pr-open", f"PR opened, not merged ({why}).", pr_url=url)
+
+    # Hard guard: ask GitHub what the PR really targets. Never merge anything into the main branch.
+    info = gh_json(["pr", "view", url, "--json", "baseRefName"], root) or {}
+    target = info.get("baseRefName")
+    if target != integ or target == main:
+        return finish(root, state, "pr-open", f"PR targets '{target}', not the integration branch '{integ}'. Not merging.", pr_url=url)
+
+    if is_on(conf, "ci_wait"):
+        say(f"  [{state['name']}] waiting for CI", quiet)
+        passed, info_text = wait_for_ci(url, root, int(cv(conf, "ci_timeout")))
+        if not passed:
+            return finish(root, state, "ci-failed", f"CI did not pass:\n{info_text}", pr_url=url)
+
+    method = cv(conf, "merge_method")
+    if method not in ("merge", "squash", "rebase"):
+        raise FactoryError(f"merge_method must be merge, squash or rebase, not '{method}'")
+    say(f"  [{state['name']}] merge into {integ} ({method})", quiet)
+    merged = run(["gh", "pr", "merge", url, f"--{method}"], cwd=root)
+    if merged.returncode != 0:
+        return finish(root, state, "merge-failed", "gh pr merge failed: " + (merged.stderr.strip() or merged.stdout.strip()), pr_url=url)
+    git("fetch", remote, integ, "--quiet", cwd=root)
+    result = finish(root, state, "merged", f"merged into {integ}", pr_url=url)
+    cleanup_feature(root, conf, state, delete_remote=True)
+    return result
+
+
+# ---------------------------------------------------------------- deliver (build + ship with review cycles)
+
+def deliver(root, conf, name, task, merge=True, runner=None, model=None, attempts=None, timeout=None,
+            quiet=False, lock=None, title=None, issue=None, base=None):
+    state = create_feature(root, conf, name, base=base, lock=lock, title=title, task=task, issue=issue)
+    state["task"] = task
+    save_state(root, state["name"], state)
+    feedback = ""
+    cycles = int(cv(conf, "max_review_cycles"))
+    for cycle in range(1, cycles + 1):
+        if not build_feature(root, conf, state, task, feedback, runner, model, attempts, timeout, quiet):
+            return {"status": state["status"], "message": state.get("note", ""), "pr_url": state.get("pr_url")}
+        outcome = ship_feature(root, conf, state["name"], merge=merge, quiet=quiet)
+        if outcome["status"] == "review-failed" and cycle < cycles:
+            say(f"  [{state['name']}] review asked for changes, cycle {cycle} of {cycles}", quiet)
+            feedback = "A reviewer rejected the previous version. Fix every blocker and major finding:\n\n" + outcome["message"]
+            continue
+        return outcome
+    return outcome
+
+
+# ---------------------------------------------------------------- commands
+
+def read_task(args, state=None):
+    if getattr(args, "prompt_file", None):
+        return Path(args.prompt_file).expanduser().read_text()
+    if getattr(args, "prompt", None):
+        return args.prompt
+    if state and state.get("task"):
+        return state["task"]
+    raise FactoryError("give the task with --prompt TEXT or --prompt-file FILE")
+
+
+def cmd_feature(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    state = create_feature(root, conf, args.name, base=args.base, setup=not args.no_setup)
+    print(f"Feature '{state['name']}' ready.\n  branch:   {state['branch']} (from {state['base']})\n  worktree: {state['worktree']}")
+    print(f"\nWork in it by hand:  cd {state['worktree']}  and open your runtime there")
+    print(f"Or automate it:      factory go {state['name']} --prompt \"...\"")
+
+
+def cmd_run(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    existing = load_state(root, slugify(args.name))
+    task = read_task(args, existing)
+    state = create_feature(root, conf, args.name, task=task)
+    state["task"] = task
+    ok = build_feature(root, conf, state, task, runner=args.runner, model=args.model, attempts=args.attempts,
+                       timeout=args.timeout, quiet=args.quiet)
+    print(f"\n{state['name']}: {state['status']}" + (f" ({state.get('note')})" if state.get("note") else ""))
+    if ok:
+        print(f"Next: factory ship {state['name']}")
+    raise SystemExit(0 if ok else 1)
+
+
+def cmd_review(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    state = require_state(root, args.name)
+    bref = base_ref(root, conf, state["base"])
+    ok, results = run_gates(Path(state["worktree"]), conf)
+    review = review_feature(root, conf, state, bref, results, high=args.high, runner=args.runner, model=args.model)
+    print(review["text"].strip())
+    print(f"\nVerdict: {review['verdict']}")
+    raise SystemExit(0 if review["verdict"] == "PASS" else 2)
+
+
+EXIT_OK = {"merged", "pr-open", "ready"}
+EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked"}
+
+
+def report(outcome):
+    print(f"\nResult: {outcome['status']}")
+    if outcome.get("message"):
+        print(outcome["message"][:2000])
+    if outcome.get("pr_url"):
+        print(f"PR: {outcome['pr_url']}")
+    if outcome["status"] in EXIT_OK:
+        raise SystemExit(0)
+    raise SystemExit(2 if outcome["status"] in EXIT_HUMAN else 1)
+
+
+def cmd_ship(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    report(ship_feature(root, conf, args.name, merge=not args.no_merge))
+
+
+def cmd_go(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    existing = load_state(root, slugify(args.name))
+    task = read_task(args, existing)
+    outcome = deliver(root, conf, args.name, task, merge=not args.no_merge, runner=args.runner, model=args.model,
+                      attempts=args.attempts, timeout=args.timeout, quiet=args.quiet, base=args.base)
+    report(outcome)
+
+
+def cmd_status(args):
+    root = main_root(args.project)
+    states = all_states(root)
+    if not states:
+        print("No features yet. Start one with: factory feature NAME")
+    for s in states:
+        print(f"{s['name']:<32} {s['status']:<16} {s['branch']}" + (f"  {s['pr_url']}" if s.get("pr_url") else ""))
+        if s.get("note") and s["status"] not in ("merged", "created"):
+            print(f"    {s['note'].splitlines()[0][:110]}")
+    from .queue import list_items
+    items = list_items(root)
+    if items:
+        print("\nQueue:")
+        for item in items:
+            print(f"  {item['id']:<34} {item['status']:<10} {item.get('result', '')}")
+
+
+def cmd_abort(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    state = require_state(root, args.name)
+    cleanup_feature(root, conf, state, delete_remote=args.remote)
+    state["status"] = "abandoned"
+    save_state(root, state["name"], state)
+    print(f"Feature '{state['name']}' removed (worktree and local branch).")
+
+
+def cmd_prune(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    removed = 0
+    for state in all_states(root):
+        if state["status"] in ("merged", "abandoned"):
+            if Path(state["worktree"]).exists() or rev_exists(f"refs/heads/{state['branch']}", root):
+                cleanup_feature(root, conf, state)
+                removed += 1
+    git("worktree", "prune", cwd=root)
+    print(f"Pruned {removed} finished feature(s).")

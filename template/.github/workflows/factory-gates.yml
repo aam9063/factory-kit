@@ -1,0 +1,21 @@
+name: factory-gates
+
+on:
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Project setup goes here. Add what your stack needs, for example:
+      # - uses: pnpm/action-setup@v4
+      # - uses: actions/setup-node@v4
+      #   with:
+      #     node-version: 22
+      #     cache: pnpm
+      # The `setup` command from factory.project.conf (for example pnpm install) runs inside gates.py.
+
+      - name: Run factory gates
+        run: python3 .factory/gates.py

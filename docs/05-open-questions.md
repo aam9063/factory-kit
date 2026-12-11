@@ -1,0 +1,22 @@
+# 05. Open questions
+
+Things that could not be confirmed in Gentle AI's public documentation. Check them before depending on them.
+
+| Topic | What is missing | Where to look |
+|---|---|---|
+| Model routing | The README says agent and review-role models can be configured "where available", with no commands or keys. Unknown whether RDD review can use a different provider than the one that implemented. | `docs/trigger-rules.md` and `docs/agents.md` in the gentle-ai repo |
+| ODD's effect on AGENTS.md | The docs do not say whether ODD modifies AGENTS.md. The kit assumes it does not. | Run a feature and `git diff` AGENTS.md |
+| Exact task ID format | Not specified in the docs. | A real `odd/tasks/*.md` |
+| `ask-on-risk` with no human | What the harness does exactly when nobody can answer. | `readme-reference.md` of gentle-pi |
+| Shared Engram memory | How to share or isolate memory across runtimes and projects. | `docs/engram.md` |
+| `gentle-ai review mode` | The subcommand appears in the README but `usage.md` does not document it. | `gentle-ai review --help` |
+| Context files of other runtimes | Gemini CLI reads `GEMINI.md`; the kit only creates `CLAUDE.md`. If you use it, configure it to read `AGENTS.md` or create `GEMINI.md` with an import. | Gemini CLI documentation |
+| Subscription terms | Using subscriptions with CLIs and in automated or unattended modes. | Each provider's terms |
+| Headless flags in `runners.conf` | `--allowedTools`, `--disallowedTools`, `--permission-mode acceptEdits` for Claude Code, `codex exec --full-auto`, and `pi -p --provider nan --model` are best guesses. | `factory runners`, then `--help` of each CLI |
+| Codex sandbox and worktrees | Codex's sandbox may block writes to the shared `.git` directory that linked worktrees use, which would break its commits. | Try one small feature with the `codex` runner |
+| `gentle-ai review assess` output | The kit reads `review_due` and `review_due_reason` from the JSON, as the docs describe. Other fields and the `--agent` value (`rdd_agent`) are unverified. | `gentle-ai review assess --help` |
+| `gh pr checks --watch` | The kit treats "no checks reported" as passed. Behavior may differ across gh versions. | `gh --version`, one real PR |
+| Branch protection API | `factory protect` is untested against GitHub and classic protection on private repos needs a paid plan. | Use the dry run first |
+| Headless command per runtime | `claude -p`, `codex exec` and `pi -p` per each tool's docs; confirm flags on your version. | `--help` of each CLI |
+
+Also: the kit (`bin/factory`) was tested locally with a new and an existing project, but not against real Gentle AI or a real agent. Your first real feature is the missing test.

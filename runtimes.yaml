@@ -1,0 +1,34 @@
+# Policy, not automation: it records which runtime you use for which kind of work.
+# You open the session in the chosen runtime; Gentle AI (ODD + RDD) gives the same
+# protocol on all of them. Fill subscription and model with what you actually have.
+# Check each provider's terms before using a subscription outside its official CLI.
+
+runtimes:
+  claude-code:
+    use_for:
+      - planning and design of large features
+      - features with ambiguous specs
+      - deep debugging and investigation
+    subscription: Claude Pro
+    model: claude-opus-5-5
+
+  pi-gentle-shell:
+    use_for:
+      - cheap, mechanical features
+      - long runs you do not need to watch
+      - implementation of features with clear specs
+    subscription: NaN Builders
+    provider: nan
+    model: deepseek-v4-flash
+
+review:
+  default:
+    runtime: claude-code
+    subscription: Claude Pro
+    model: claude-sonnet-5-5
+
+rules:
+  - One owner (one session in one runtime) per feature document. Parallelism is across features, never inside one.
+  - Each parallel feature gets its own git worktree and branch.
+  - For high-risk features, review with a different model or runtime than the one that implemented.
+  - Record in the feature document Log which runtime and model did each task.

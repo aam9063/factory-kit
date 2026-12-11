@@ -1,0 +1,85 @@
+# factory-kit
+
+Your personal Software Factory. One repo you apply to any project, new or existing.
+
+Gentle AI (ODD + RDD) provides the work protocol on every runtime (Claude Code, Codex, OpenCode, Pi). This kit adds what ODD does not define: verification principles (based on Lauren Tan's agent workflow), hard constraints, a Feature Map, a runtime policy, and one command to install all of it into any project and keep it up to date.
+
+## Contents
+
+```
+factory-kit/
+├── bin/factory               CLI entry point
+├── lib/factorylib/           the CLI code (Python standard library only)
+├── runners.conf              how to call each agent CLI headless
+├── tests/smoke_test.py       end-to-end test with fake runners and a fake gh
+├── template/
+│   ├── core.md               shared rules (synced into every project)
+│   ├── AGENTS.md             skeleton with managed zones and your own zone
+│   ├── factory.project.conf  the only per-project data (commands, branches, automation)
+│   ├── .githooks/            pre-push and commit-msg guards
+│   ├── .github/              CI workflow (gates) and PR template
+│   ├── .factory/gates.py     gates runner used by CI
+│   ├── docs/feature-map.md
+│   └── odd/tasks/            ODD creates one document per feature here
+├── prompts/onboarding.md     prompt for an agent to fill in a project's config
+├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
+├── runtimes.yaml             which runtime and model you use for what
+├── docs/                     step-by-step guides
+└── VERSION
+```
+
+## Install (once per machine)
+
+```bash
+git clone <your-repo-url> ~/factory-kit
+chmod +x ~/factory-kit/bin/factory
+mkdir -p ~/.local/bin && ln -s ~/factory-kit/bin/factory ~/.local/bin/factory
+factory version
+```
+
+Requires Python 3 (standard library only). Gentle AI and your runtimes are assumed to be installed already.
+
+## Quick use
+
+```bash
+# New project
+mkdir my-project && cd my-project
+factory init --git-init
+factory onboard            # prints a prompt; paste it into your agent
+factory check --run
+
+# Existing project
+cd my-project
+git switch -c chore/factory-setup
+factory init
+factory onboard
+factory check --run
+
+# After improving the kit
+cd ~/factory-kit && git commit -am "..." && cd -
+factory sync               # in each project
+```
+
+## Automation in one minute
+
+```bash
+factory go add-login --prompt "add a login form"      # implement, gates, review, PR, merge into dev
+factory queue add "dark mode" --prompt "..."          # or queue several
+factory queue pull                                    # turn GitHub issues labeled "factory" into tasks
+factory queue run --parallel 2
+factory autopilot --pull-issues --max-features 5      # unattended loop, bounded
+```
+
+It merges into your integration branch (`dev`) only. Merging `dev` into `main` is always yours. Read `docs/06-automation.md` before the first run.
+
+## Guides
+
+| Guide | Purpose |
+|---|---|
+| `docs/00-machine-setup.md` | Install the kit and check Gentle AI |
+| `docs/01-new-project.md` | Start a project from scratch |
+| `docs/02-existing-project.md` | Add the factory to a project that already has code |
+| `docs/03-daily-workflow.md` | Working a feature, RDD, branches, parallel work |
+| `docs/04-improving-the-factory.md` | Turn failures into rules and propagate improvements |
+| `docs/05-open-questions.md` | What could not be confirmed in the documentation |
+| `docs/06-automation.md` | The automation: pipeline, commands, safety model, setup checklist |

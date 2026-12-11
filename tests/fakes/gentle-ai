@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$1 $2" in
+  "review assess") echo "${FAKE_RDD:-{\"review_due\": false, \"review_due_reason\": \"passive\"}}" ;;
+  *) echo "gentle-ai fake: ok" ;;
+esac

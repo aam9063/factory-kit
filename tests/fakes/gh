@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Fake gh for the factory smoke test. Keeps state in $FAKE_GH_DIR and merges into the bare repo $FAKE_REMOTE."""
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+state_dir = Path(os.environ["FAKE_GH_DIR"])
+state_dir.mkdir(exist_ok=True)
+prs_file = state_dir / "prs.json"
+prs = json.loads(prs_file.read_text()) if prs_file.exists() else []
+args = sys.argv[1:]
+with (state_dir / "calls.log").open("a") as log:
+    log.write(" ".join(args) + "\n")
+
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+
+def save():
+    prs_file.write_text(json.dumps(prs))
+
+if args[:2] == ["pr", "list"]:
+    head = opt("--head")
+    print(json.dumps([{"url": p["url"], "baseRefName": p["base"]} for p in prs if p["head"] == head and p["state"] == "open"]))
+elif args[:2] == ["pr", "create"]:
+    n = len(prs) + 1
+    pr = {"url": f"https://example.test/pr/{n}", "base": opt("--base"), "head": opt("--head"), "state": "open", "title": opt("--title"),
+          "body": Path(opt("--body-file")).read_text()}
+    prs.append(pr); save()
+    print(pr["url"])
+elif args[:2] == ["pr", "view"]:
+    pr = next(p for p in prs if p["url"] == args[2])
+    print(json.dumps({"baseRefName": os.environ.get("FAKE_GH_FORCE_BASE") or pr["base"]}))
+elif args[:2] == ["pr", "checks"]:
+    if os.environ.get("FAKE_GH_CI") == "fail":
+        print("some checks failed"); sys.exit(1)
+    print("all checks passed")
+elif args[:2] == ["pr", "merge"]:
+    pr = next(p for p in prs if p["url"] == args[2])
+    remote = os.environ["FAKE_REMOTE"]
+    for attempt in range(10):
+        work = tempfile.mkdtemp()
+        subprocess.run(["git", "clone", "-q", remote, work], check=True)
+        subprocess.run(["git", "switch", "-q", pr["base"]], cwd=work, check=True)
+        subprocess.run(["git", "merge", "--no-ff", "-q", "-m", f"Merge {pr['head']}", f"origin/{pr['head']}"], cwd=work, check=True)
+        if subprocess.run(["git", "push", "-q", "origin", pr["base"]], cwd=work, capture_output=True).returncode == 0:
+            break
+    pr["state"] = "merged"; save()
+elif args[:2] == ["issue", "list"]:
+    f = state_dir / "issues.json"
+    print(f.read_text() if f.exists() else "[]")
+elif args[:2] == ["issue", "comment"]:
+    pass
+elif args[:2] == ["repo", "view"]:
+    print(json.dumps({"nameWithOwner": "me/demo"}))
+elif args[:2] == ["auth", "status"]:
+    pass
+elif args[:1] == ["api"]:
+    sys.stdin.read()
+else:
+    print("fake gh: unsupported " + " ".join(args), file=sys.stderr); sys.exit(2)
