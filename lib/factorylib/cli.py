@@ -2,13 +2,14 @@
 import argparse
 import sys
 
-from . import queue, scaffold, work
+from . import measure, queue, scaffold, work
 from .common import VERSION, FactoryError, print_error
 
 EPILOG = """\
 Set up a project:   init, onboard, render, check, hooks, sync, sync-all, protect
-Automated work:     feature, run, gates, review, ship, go
-Queue and autopilot: queue add|list|pull|run|clear, autopilot, status, stats
+Automated work:     feature, run, gates, review, ship, go, approve
+Queue and autopilot: queue add|list|pull|run|clear, autopilot, status
+Measure and improve: stats, score, improve
 Housekeeping:       runners, abort, prune
 Merging the integration branch into the main branch is never automated.
 """
@@ -112,6 +113,14 @@ def build_parser():
     project(p)
     p.set_defaults(fn=work.cmd_go)
 
+    p = sub.add_parser("approve", help="approve a feature's plan (after plan-review) and optionally deliver it")
+    p.add_argument("name")
+    p.add_argument("--run", action="store_true", help="deliver right after approving (like factory go)")
+    p.add_argument("--no-merge", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    project(p)
+    p.set_defaults(fn=work.cmd_approve)
+
     p = sub.add_parser("status", help="features and queue")
     project(p)
     p.set_defaults(fn=work.cmd_status)
@@ -148,9 +157,31 @@ def build_parser():
     project(p)
     p.set_defaults(fn=queue.cmd_autopilot)
 
-    p = sub.add_parser("stats", help="runner and model statistics")
+    p = sub.add_parser("stats", help="runner, model, delivery and scorer statistics")
+    p.add_argument("--all", action="store_true", help="every project, from the central telemetry")
+    p.add_argument("--days", type=int, help="only the last N days")
     project(p)
-    p.set_defaults(fn=queue.cmd_stats)
+    p.set_defaults(fn=measure.cmd_stats)
+
+    p = sub.add_parser("score", help="run the scorers on a feature now (ignores sampling and scoring = off)")
+    p.add_argument("name")
+    p.add_argument("--scorers", help="comma list, default: the scorers key")
+    project(p)
+    p.set_defaults(fn=measure.cmd_score)
+
+    p = sub.add_parser("improve", help="self-improvement: turn failing scores into a PR on the factory kit (never merges)")
+    p.add_argument("--min-failures", type=int, default=10)
+    p.add_argument("--days", type=int, default=14, help="only failures from the last N days")
+    p.add_argument("--runner", default="claude")
+    p.add_argument("--model")
+    p.add_argument("--kit", help="path to the factory kit clone (default: this kit)")
+    p.add_argument("--base", default="main", help="kit branch the PR targets")
+    p.add_argument("--remote", default="origin")
+    p.add_argument("--gate", default="python3 tests/smoke_test.py", help="kit check that must pass before the PR")
+    p.add_argument("--timeout", type=int, default=3600)
+    p.add_argument("--dry-run", action="store_true", help="only write the prompt with the evidence")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=measure.cmd_improve)
 
     p = sub.add_parser("version")
     p.set_defaults(fn=lambda a: print(VERSION))

@@ -20,3 +20,12 @@ Things that could not be confirmed in Gentle AI's public documentation. Check th
 | Headless command per runtime | `claude -p`, `codex exec` and `pi -p` per each tool's docs; confirm flags on your version. | `--help` of each CLI |
 
 Also: the kit (`bin/factory`) was tested locally with a new and an existing project, but not against real Gentle AI or a real agent. Your first real feature is the missing test.
+
+## Added in 0.3.0
+
+- Whether `claude -p --output-format json` prints a single JSON object with `total_cost_usd`, `usage` and `result`
+  in your installed version. The `claude-json` runners depend on it.
+- Whether Pi or Codex print cost or token usage in headless mode. If not, a wrapper script can print
+  `FACTORY_USAGE: cost=... tokens=...`.
+- How much quota scorers use on a subscription. Start with `sampling_rate` at 100, check `factory stats`, lower it if needed.
+- Whether the red check is fast enough with your test runner. Set `test_red_cmd` to run only `{files}`.

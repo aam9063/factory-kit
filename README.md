@@ -11,6 +11,7 @@ factory-kit/
 ├── bin/factory               CLI entry point
 ├── lib/factorylib/           the CLI code (Python standard library only)
 ├── runners.conf              how to call each agent CLI headless
+├── scorers/                  rubrics that grade each delivery (efficiency, test-quality)
 ├── tests/smoke_test.py       end-to-end test with fake runners and a fake gh
 ├── template/
 │   ├── core.md               shared rules (synced into every project)
@@ -72,6 +73,17 @@ factory autopilot --pull-issues --max-features 5      # unattended loop, bounded
 
 It merges into your integration branch (`dev`) only. Merging `dev` into `main` is always yours. Read `docs/06-automation.md` before the first run.
 
+## Measure and improve in one minute
+
+```bash
+factory approve add-login --run     # big or risky features stop for your OK on the plan first
+factory stats --all --days 30       # cost and minutes per merged PR, first-pass rate, scorer pass rates
+factory score add-login             # grade one delivery now
+factory improve                     # 10+ failing grades: a PR on this kit that fixes the pattern (never merged)
+```
+
+Read `docs/07-measurement.md` for the feedback loop.
+
 ## Guides
 
 | Guide | Purpose |
@@ -83,3 +95,5 @@ It merges into your integration branch (`dev`) only. Merging `dev` into `main` i
 | `docs/04-improving-the-factory.md` | Turn failures into rules and propagate improvements |
 | `docs/05-open-questions.md` | What could not be confirmed in the documentation |
 | `docs/06-automation.md` | The automation: pipeline, commands, safety model, setup checklist |
+| `docs/07-measurement.md` | Planning gate, red check, budgets, scorers, statistics and self-improvement |
+| `docs/improvement-log.md` | What each self-improvement run changed and why |

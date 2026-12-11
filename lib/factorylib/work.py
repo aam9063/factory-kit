@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import threading
@@ -11,8 +12,8 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .common import (
-    FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, read_conf, run,
-    run_dir, save_state, say, slugify, stamp, tail, wait_seconds,
+    FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, parse_usage, read_conf,
+    read_jsonl, run, run_dir, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
 )
 from .scaffold import load_runners
 
@@ -136,6 +137,60 @@ def cleanup_feature(root, conf, state, delete_remote=False):
     git("worktree", "prune", cwd=root)
 
 
+# ---------------------------------------------------------------- budgets
+
+AGENT_KINDS = ("plan", "implement", "review")
+
+
+def _limit(conf, key):
+    try:
+        return float(cv(conf, key) or 0)
+    except ValueError:
+        raise FactoryError(f"{key} must be a number, not '{cv(conf, key)}'")
+
+
+def feature_spend(root, state):
+    """Agent minutes and cost spent on this feature since its delivery started."""
+    since = state.get("started_epoch", 0)
+    minutes, cost = 0.0, 0.0
+    for r in read_jsonl(fdir(root) / "runs.jsonl"):
+        if r.get("feature") == state["name"] and r.get("kind") in AGENT_KINDS and r.get("epoch", 0) >= since:
+            minutes += r.get("seconds", 0) / 60
+            cost += r.get("cost") or 0
+    return minutes, cost
+
+
+def today_spend():
+    """Agent minutes and cost across every project today (central telemetry, local time)."""
+    midnight = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+    minutes, cost = 0.0, 0.0
+    for r in read_jsonl(telemetry_dir() / "runs.jsonl"):
+        if r.get("epoch", 0) >= midnight and r.get("kind") in AGENT_KINDS + ("score",):
+            minutes += r.get("seconds", 0) / 60
+            cost += r.get("cost") or 0
+    return minutes, cost
+
+
+def budget_problem(root, conf, state=None):
+    """A message when a budget is exhausted, otherwise None. 0 means no limit."""
+    daily_minutes, daily_cost = _limit(conf, "daily_minutes"), _limit(conf, "daily_cost")
+    if daily_minutes or daily_cost:
+        minutes, cost = today_spend()
+        if daily_minutes and minutes >= daily_minutes:
+            return f"daily budget reached: {minutes:.0f} of {daily_minutes:.0f} agent minutes used today"
+        if daily_cost and cost >= daily_cost:
+            return f"daily budget reached: ${cost:.2f} of ${daily_cost:.2f} spent today"
+    if state is not None:
+        max_minutes, max_cost = _limit(conf, "max_feature_minutes"), _limit(conf, "max_feature_cost")
+        if max_minutes or max_cost:
+            minutes, cost = feature_spend(root, state)
+            if max_minutes and minutes >= max_minutes:
+                return f"feature budget reached: {minutes:.0f} of {max_minutes:.0f} agent minutes"
+            if max_cost and cost >= max_cost:
+                return f"feature budget reached: ${cost:.2f} of ${max_cost:.2f}"
+    return None
+
+
 # ---------------------------------------------------------------- headless runs
 
 def allowed_tools(conf):
@@ -229,6 +284,11 @@ Follow AGENTS.md and the ODD protocol.
 - If something is risky, irreversible, product-ambiguous or needs credentials, stop that part, record the open decision in the Log, and finish the rest.
 - Your final message must end with one line: RESULT: DONE, RESULT: PARTIAL or RESULT: BLOCKED, followed by a three-line summary.""",
     ]
+    if state.get("plan"):
+        parts.append(f"""## Approved plan
+
+Follow the plan in odd/tasks/{state['name']}.md. Implement it slice by slice, one commit per slice, and record
+the evidence for each spec in its Log. If the plan turns out to be wrong, stop and explain why instead of improvising.""")
     if feedback:
         parts.append("## Feedback from the previous attempt (fix this first)\n\n" + feedback)
     return "\n\n".join(parts) + "\n"
@@ -246,14 +306,124 @@ def implement(root, conf, state, task, feedback="", runner=None, model=None, tim
     command = build_command(root, conf, runner, model, prompt_file)
     say(f"  [{state['name']}] implement with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-implement.log", timeout, quiet)
-    result = parse_result(output)
+    text, cost, tokens = parse_usage(output)
+    result = parse_result(text)
     ahead = commits_ahead(worktree, base_ref(root, conf, state["base"]))
     dirty = is_dirty(worktree)
     log_run(root, {
         "kind": "implement", "feature": state["name"], "runner": runner, "model": model, "rc": code,
-        "seconds": seconds, "result": result, "ahead": ahead, "timed_out": timed_out,
+        "seconds": seconds, "result": result, "ahead": ahead, "timed_out": timed_out, "cost": cost, "tokens": tokens,
     })
     return {"rc": code, "result": result, "ahead": ahead, "dirty": dirty, "timed_out": timed_out, "output": output}
+
+
+# ---------------------------------------------------------------- plan
+
+PLAN_PROMPT = """You are the planner in an automated software factory, running unattended in an isolated git worktree.
+Branch: {branch} (based on {base}). Follow AGENTS.md and the ODD protocol. Do not write production code.
+
+## Task
+
+{task}
+
+## What to produce
+
+1. Read the code the task touches (targeted searches, not whole-repo reads).
+2. Write the ODD feature document odd/tasks/{name}.md with:
+   - ## Specs: numbered S1, S2, ... Each one observable, with how it will be verified (test, command or UI check).
+   - ## Tasks: vertical slices, each end to end and roughly 100 to 200 changed lines, in delivery order,
+     each naming the specs it covers and its verification. No horizontal layers (all DB, then all API, ...).
+   - ## Open questions: product decisions you cannot make. Empty if none.
+   - ## Log: empty.
+3. Commit only that document: docs(odd): plan {name}
+4. End your final message with exactly these three lines:
+PLAN_SIZE: small | medium | large
+PLAN_RISK: low | high
+RESULT: DONE
+
+small means one slice of under about 150 changed lines. high risk means any of: auth, permissions, payments,
+data migrations or deletion, public API contracts, security, infrastructure, or open product questions.
+"""
+
+
+def plan_feature(root, conf, state, task, quiet=False):
+    runner = cv(conf, "runner_implement")
+    model = cv(conf, "model_plan") or cv(conf, "model_implement")
+    worktree = Path(state["worktree"])
+    folder = run_dir(root, state["name"])
+    label = stamp()
+    prompt_file = folder / f"{label}-plan.prompt.md"
+    prompt_file.write_text(PLAN_PROMPT.format(branch=state["branch"], base=state["base"], task=task.strip(), name=state["name"]))
+    command = build_command(root, conf, runner, model, prompt_file)
+    say(f"  [{state['name']}] plan with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
+    code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-plan.log", int(cv(conf, "timeout")), quiet)
+    text, cost, tokens = parse_usage(output)
+    size = (re.findall(r"^\s*PLAN_SIZE:\s*(small|medium|large)\b", text, re.M | re.I) or ["large"])[-1].lower()
+    risk = (re.findall(r"^\s*PLAN_RISK:\s*(low|high)\b", text, re.M | re.I) or ["high"])[-1].lower()
+    doc = f"odd/tasks/{state['name']}.md"
+    ok = code == 0 and (worktree / doc).exists() and not is_dirty(worktree)
+    log_run(root, {"kind": "plan", "feature": state["name"], "runner": runner, "model": model, "rc": code,
+                   "seconds": seconds, "size": size, "risk": risk, "ok": ok, "cost": cost, "tokens": tokens})
+    if not ok:
+        why = "timed out" if timed_out else ("runner failed" if code else f"{doc} missing or not committed")
+        return {"ok": False, "reason": why}
+    return {"ok": True, "size": size, "risk": risk, "doc": doc}
+
+
+# ---------------------------------------------------------------- tests must fail on the base code
+
+def red_check(root, conf, state, quiet=False):
+    """Run the new or changed test files against the base code. They should fail there.
+
+    Returns None when disabled, otherwise a dict with ok, note and details. Infrastructure problems
+    (the base worktree cannot be set up) are reported as skipped, not as a failure of the agent.
+    """
+    if not is_on(conf, "test_red"):
+        return None
+    worktree = Path(state["worktree"])
+    bref = base_ref(root, conf, state["base"])
+    pattern = re.compile(cv(conf, "test_pattern"))
+    rows = git("diff", "--name-status", "--no-renames", f"{bref}...HEAD", cwd=worktree).stdout.splitlines()
+    files = []
+    for row in rows:
+        parts = row.split("\t")
+        if len(parts) == 2 and parts[0][:1] in ("A", "M") and pattern.search(parts[1]):
+            files.append(parts[1])
+    if not files:
+        fail = cv(conf, "test_red_missing") == "fail"
+        return {"ok": not fail, "status": "no-tests", "files": [],
+                "note": "no test files were added or changed" + (" (test_red_missing = fail)" if fail else "")}
+    red = worktrees_root(root, conf) / f".red-{state['name']}"
+    if red.exists():
+        git("worktree", "remove", "--force", str(red), cwd=root)
+    added = git("worktree", "add", "--detach", str(red), bref, cwd=root)
+    if added.returncode != 0:
+        return {"ok": True, "status": "skipped", "files": files, "note": "could not create the base worktree: " + added.stderr.strip()}
+    try:
+        for rel in files:
+            target = red / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(worktree / rel, target)
+        setup_cmd = cv(conf, "setup")
+        if setup_cmd and run(setup_cmd, cwd=red).returncode != 0:
+            return {"ok": True, "status": "skipped", "files": files, "note": "setup failed in the base worktree"}
+        command = cv(conf, "test_red_cmd") or conf.get("test", "").strip()
+        if not command:
+            return {"ok": True, "status": "skipped", "files": files, "note": "no test command configured"}
+        command = command.replace("{files}", " ".join(shlex.quote(f) for f in files))
+        say(f"  [{state['name']}] red check: new tests against {bref}", quiet)
+        try:
+            res = run(command, cwd=red, timeout=int(cv(conf, "timeout")))
+            code, out = res.returncode, res.stdout + res.stderr
+        except subprocess.TimeoutExpired:
+            return {"ok": True, "status": "skipped", "files": files, "note": "timed out on the base code"}
+        if code != 0:
+            return {"ok": True, "status": "red", "files": files, "note": "the new tests fail on the base code, as they should"}
+        return {"ok": False, "status": "green-on-base", "files": files, "tail": tail(out, 20),
+                "note": "the new tests also pass on the base code, so they do not prove the change"}
+    finally:
+        git("worktree", "remove", "--force", str(red), cwd=root)
+        git("worktree", "prune", cwd=root)
 
 
 # ---------------------------------------------------------------- gates
@@ -312,6 +482,11 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
     attempts = int(attempts or cv(conf, "max_attempts"))
     worktree = Path(state["worktree"])
     for attempt in range(1, attempts + 1):
+        over = budget_problem(root, conf, state)
+        if over:
+            state.update(status="over-budget", note=over)
+            save_state(root, state["name"], state)
+            return False
         state["status"] = "implementing"
         state["attempts"] = state.get("attempts", 0) + 1
         save_state(root, state["name"], state)
@@ -335,6 +510,17 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
         log_run(root, {"kind": "gates", "feature": state["name"], "ok": ok, "seconds": wait_seconds(start)})
         if not ok:
             problems.append("The gates failed:\n\n" + gates_failure_text(results))
+        elif not problems:
+            red = red_check(root, conf, state, quiet)
+            if red is not None:
+                state["red"] = {k: red[k] for k in ("ok", "status", "note", "files")}
+                log_run(root, {"kind": "red", "feature": state["name"], "ok": red["ok"], "status": red["status"], "files": len(red["files"])})
+                if not red["ok"]:
+                    problems.append(
+                        "Test check failed: " + red["note"] + ".\n\nFiles: " + ", ".join(red["files"]) +
+                        "\n\nWrite tests that fail without your change and pass with it. Do not keep tautological tests."
+                        if red["status"] == "green-on-base" else
+                        "Test check failed: " + red["note"] + ". Add tests that prove the change.")
         if not problems:
             state.update(status="implemented", gates=results, note=f"implemented in {attempt} attempt(s)")
             save_state(root, state["name"], state)
@@ -407,10 +593,12 @@ def review_feature(root, conf, state, bref, results, high=False, runner=None, mo
     command = build_command(root, conf, runner, model, prompt_file)
     say(f"  [{state['name']}] review with runner '{runner}'" + (f", model {model}" if model else "") + (" (high risk)" if high else ""), quiet)
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-review.md", int(cv(conf, "timeout")), True)
-    verdict = parse_verdict(output) if code == 0 else "NEEDS_HUMAN"
+    text, cost, tokens = parse_usage(output)
+    verdict = parse_verdict(text) if code == 0 else "NEEDS_HUMAN"
     head = git("rev-parse", "HEAD", cwd=worktree).stdout.strip()
-    log_run(root, {"kind": "review", "feature": state["name"], "runner": runner, "model": model, "rc": code, "seconds": seconds, "verdict": verdict})
-    return {"verdict": verdict, "text": output, "sha": head, "model": model, "runner": runner}
+    log_run(root, {"kind": "review", "feature": state["name"], "runner": runner, "model": model, "rc": code,
+                   "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens})
+    return {"verdict": verdict, "text": text, "sha": head, "model": model, "runner": runner}
 
 
 # ---------------------------------------------------------------- RDD
@@ -455,6 +643,11 @@ def compose_pr(root, conf, state, results, review, risk, bref):
     risk_line = "RDD not used" if risk is None else (
         "RDD assessment failed (treated as high risk)" if risk["due"] is None else
         ("high risk" if risk["due"] else "not high risk") + (f" ({risk['reason']})" if risk["reason"] else ""))
+    red = state.get("red")
+    red_line = "not checked (test_red = off)" if not red else f"{red['status']}: {red['note']}"
+    plan = state.get("plan")
+    plan_line = "no planning stage" if not plan else (
+        f"{plan['size']}, {plan['risk']} risk, approved by {state.get('plan_approved') or 'nobody'} ({plan['doc']})")
     review_block = "Review skipped (review = off)." if review is None else (
         f"Verdict: **{review['verdict']}** (runner {review['runner']}, model {review['model'] or 'default'})\n\n"
         f"<details><summary>Reviewer notes</summary>\n\n{review['text'].strip()[:4000]}\n\n</details>")
@@ -468,6 +661,9 @@ Commits:
 ## How it was verified
 
 {gates_table(results)}
+
+- New tests against the base code: {red_line}
+- Plan: {plan_line}
 
 ## Review
 
@@ -498,6 +694,14 @@ def wait_for_ci(url, cwd, timeout):
     if "no checks reported" in text:
         return True, "no CI checks reported, relying on local gates"
     return False, tail(res.stdout + res.stderr, 10)
+
+
+def snapshot_diff(root, state, bref):
+    """Keep the final diff next to the run logs, so scorers can read it after the worktree is gone."""
+    worktree = state["worktree"]
+    if Path(worktree).exists():
+        diff = git("diff", "--stat", "--patch", f"{bref}...HEAD", cwd=worktree).stdout
+        (run_dir(root, state["name"]) / "final.diff").write_text(diff[:MAX_DIFF])
 
 
 def finish(root, state, status, message, **extra):
@@ -558,6 +762,7 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
     if git("remote", "get-url", remote, cwd=root).returncode != 0:
         return finish(root, state, "ready", f"gates and review passed, but there is no git remote '{remote}'.")
 
+    snapshot_diff(root, state, bref)
     say(f"  [{state['name']}] push and PR", quiet)
     push = git("push", "-u", "--force-with-lease", remote, branch, cwd=worktree)
     if push.returncode != 0:
@@ -615,21 +820,89 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
 
 def deliver(root, conf, name, task, merge=True, runner=None, model=None, attempts=None, timeout=None,
             quiet=False, lock=None, title=None, issue=None, base=None):
+    start = time.time()
     state = create_feature(root, conf, name, base=base, lock=lock, title=title, task=task, issue=issue)
     state["task"] = task
+    state.setdefault("started_epoch", round(start, 1))
     save_state(root, state["name"], state)
+    outcome = _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, quiet)
+    record_delivery(root, conf, state["name"], outcome, start, quiet)
+    return outcome
+
+
+def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, quiet):
+    def stop(status, message):
+        state.update(status=status, note=message)
+        save_state(root, state["name"], state)
+        return {"status": status, "message": message, "pr_url": state.get("pr_url")}
+
+    over = budget_problem(root, conf, state)
+    if over:
+        return stop("over-budget", over)
+
+    mode = cv(conf, "plan")
+    if mode not in ("off", "auto", "always"):
+        raise FactoryError(f"plan must be off, auto or always, not '{mode}'")
+    if mode != "off" and not state.get("plan_approved"):
+        if not state.get("plan"):
+            state["status"] = "planning"
+            save_state(root, state["name"], state)
+            planned = plan_feature(root, conf, state, task, quiet)
+            if not planned["ok"]:
+                return stop("failed", "planning failed: " + planned["reason"])
+            state["plan"] = {k: planned[k] for k in ("size", "risk", "doc")}
+        plan = state["plan"]
+        if mode == "always" or plan["size"] != "small" or plan["risk"] != "low":
+            return stop("plan-review", f"plan ready for review ({plan['size']}, {plan['risk']} risk): "
+                        f"{state['worktree']}/{plan['doc']}. Edit it if needed, then run: factory approve {state['name']} --run")
+        state["plan_approved"] = "auto (small, low risk)"
+        save_state(root, state["name"], state)
+
     feedback = ""
     cycles = int(cv(conf, "max_review_cycles"))
+    outcome = None
     for cycle in range(1, cycles + 1):
+        state["review_cycles"] = cycle
+        save_state(root, state["name"], state)
         if not build_feature(root, conf, state, task, feedback, runner, model, attempts, timeout, quiet):
             return {"status": state["status"], "message": state.get("note", ""), "pr_url": state.get("pr_url")}
+        over = budget_problem(root, conf, state)
+        if over:
+            return stop("over-budget", over)
         outcome = ship_feature(root, conf, state["name"], merge=merge, quiet=quiet)
+        state = load_state(root, state["name"]) or state
         if outcome["status"] == "review-failed" and cycle < cycles:
             say(f"  [{state['name']}] review asked for changes, cycle {cycle} of {cycles}", quiet)
             feedback = "A reviewer rejected the previous version. Fix every blocker and major finding:\n\n" + outcome["message"]
             continue
         return outcome
     return outcome
+
+
+def record_delivery(root, conf, name, outcome, start, quiet=False):
+    """One summary record per delivery, then the scorers. Scoring never changes the outcome."""
+    state = load_state(root, name) or {"name": name}
+    if outcome["status"] == "plan-review":
+        return
+    if state.get("worktree") and Path(state["worktree"]).exists() and not (run_dir(root, name) / "final.diff").exists():
+        try:
+            snapshot_diff(root, state, base_ref(root, conf, state["base"]))
+        except FactoryError:
+            pass
+    minutes, cost = feature_spend(root, state) if state.get("started_epoch") else (0.0, 0.0)
+    implements = [r for r in read_jsonl(fdir(root) / "runs.jsonl")
+                  if r.get("feature") == name and r.get("kind") == "implement" and r.get("epoch", 0) >= state.get("started_epoch", 0)]
+    log_run(root, {
+        "kind": "feature", "feature": name, "status": outcome["status"], "merged": outcome["status"] == "merged",
+        "attempts": len(implements), "review_cycles": state.get("review_cycles", 0), "seconds": wait_seconds(start),
+        "agent_minutes": round(minutes, 1), "cost": round(cost, 4) if cost else None,
+        "red": (state.get("red") or {}).get("status"), "plan": (state.get("plan") or {}).get("size"),
+    })
+    try:
+        from .measure import run_scorers
+        run_scorers(root, conf, state, outcome["status"], quiet=quiet)
+    except Exception as error:  # scoring is advisory
+        say(f"  [{name}] scoring skipped: {type(error).__name__}: {error}", quiet)
 
 
 # ---------------------------------------------------------------- commands
@@ -681,7 +954,7 @@ def cmd_review(args):
 
 
 EXIT_OK = {"merged", "pr-open", "ready"}
-EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked"}
+EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked", "plan-review", "over-budget"}
 
 
 def report(outcome):
@@ -709,6 +982,27 @@ def cmd_go(args):
     outcome = deliver(root, conf, args.name, task, merge=not args.no_merge, runner=args.runner, model=args.model,
                       attempts=args.attempts, timeout=args.timeout, quiet=args.quiet, base=args.base)
     report(outcome)
+
+
+def cmd_approve(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    state = require_state(root, args.name)
+    if not state.get("plan"):
+        raise FactoryError(f"'{state['name']}' has no plan to approve")
+    worktree = Path(state["worktree"])
+    doc = state["plan"]["doc"]
+    if git("status", "--porcelain", "--", doc, cwd=worktree).stdout.strip():
+        git("add", "--", doc, cwd=worktree)
+        git("commit", "-q", "-m", f"docs(odd): approve plan {state['name']}", cwd=worktree, check=True)
+    if is_dirty(worktree):
+        raise FactoryError(f"the worktree has other uncommitted changes. Commit or discard them first: {worktree}")
+    state.update(plan_approved="human", status="approved", note="plan approved")
+    save_state(root, state["name"], state)
+    print(f"Plan for '{state['name']}' approved.")
+    if args.run:
+        report(deliver(root, conf, state["name"], state["task"], merge=not args.no_merge, quiet=args.quiet))
+    print(f"Next: factory go {state['name']}")
 
 
 def cmd_status(args):

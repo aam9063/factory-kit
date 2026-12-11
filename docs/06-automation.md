@@ -8,9 +8,12 @@ Everything the factory can do without you, and the one thing it never does: **me
 factory go <feature> --prompt "..."
 
   create worktree + branch feat/<feature> from the integration branch (dev)
-  -> implementer runs headless in the worktree        (runner_implement)
+  -> planner writes odd/tasks/<feature>.md            (plan = auto | always)
+     medium, large or high risk? stops at plan-review until: factory approve <feature> --run
+  -> implementer runs headless in the worktree        (runner_implement), follows the plan slice by slice
   -> gates run (typecheck, lint, test, arch_check)    deterministic, no LLM
-     fail? the failure output goes back to the implementer, up to max_attempts
+  -> red check: new tests run against dev's code      they must FAIL there (test_red)
+     fail? the output goes back to the implementer, up to max_attempts and the feature budget
   -> sync with dev (rebase), gates again
   -> RDD assessment (Gentle AI)                       risk: high / not high / unknown
   -> reviewer runs on the diff                        (runner_review), ends with VERDICT
@@ -18,6 +21,7 @@ factory go <feature> --prompt "..."
   -> push branch, open PR into dev                    (gh)
   -> wait for CI checks                               (ci_wait)
   -> merge into dev, delete branch and worktree       (automerge = dev)
+  -> delivery record + scorers grade the run          (scoring), feeds factory improve
 ```
 
 If anything fails, it stops where it is and tells you the state with `factory status`. Nothing past the failing step happens.
@@ -31,12 +35,15 @@ If anything fails, it stops where it is and tells you the state with `factory st
 | `factory gates [path]` | Run the configured gates in a folder |
 | `factory review NAME [--high]` | Review a feature branch and print the verdict |
 | `factory ship NAME [--no-merge]` | Gates, RDD, review, push, PR, CI wait, merge into dev |
-| `factory go NAME --prompt TEXT` | `run` + `ship` with review cycles |
+| `factory go NAME --prompt TEXT` | plan (if on) + `run` + `ship` with review cycles |
+| `factory approve NAME [--run]` | Approve the plan of a feature stopped at plan-review, and deliver it |
 | `factory queue add "title" [--prompt TEXT]` | Add a task to the queue |
 | `factory queue pull [--label factory]` | Turn open GitHub issues with that label into queue items |
 | `factory queue run [--parallel N] [--limit N]` | Process the queue, one worktree per feature |
 | `factory autopilot [--pull-issues] [--max-features N] [--once]` | Loop: pull issues, run the queue, wait, repeat. Bounded |
-| `factory status` / `stats` | Features and queue / runner and model statistics |
+| `factory status` | Features and queue |
+| `factory stats [--all] [--days N]` | Runner, delivery and scorer statistics (see `07-measurement.md`) |
+| `factory score NAME` / `factory improve` | Grade a delivery now / self-improvement PR on the kit |
 | `factory abort NAME` / `prune` | Remove a feature / remove merged ones |
 | `factory runners` | Show runner commands and which tools are installed |
 | `factory hooks` | Install the git hooks |
@@ -95,7 +102,8 @@ model_review_high = claude-opus-5-5
 - `.factory/features/*.json`, `.factory/queue/*.json`: state. Git-ignored.
 - `.factory/runs/<feature>/`: every prompt and log of every run. Git-ignored.
 - `.factory/runs.jsonl`: one line per run, used by `factory stats`.
+- `~/.factory/telemetry/runs.jsonl`: the same lines from every project, used by `stats --all`, the daily budget and `improve`.
 
 ## Testing the kit itself
 
-`python3 tests/smoke_test.py` runs 49 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.
+`python3 tests/smoke_test.py` runs 78 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.

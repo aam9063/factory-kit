@@ -54,12 +54,13 @@ class Env:
             "name": "demo", "integration_branch": "dev",
             "test": 'grep -q good "$(basename "$PWD")".txt || test "$(basename "$PWD")" = proj',
             "gates": "test", "runner_implement": "fake", "runner_review": "fake-review", "max_attempts": "3",
-            "ci_wait": "on",
+            "ci_wait": "on", "runner_score": "fake-score",
         }
         conf.update(conf_overrides or {})
         self.set_conf(conf)
         (self.project / ".factory" / "runners.conf").write_text(
-            f"fake = sh {FAKES}/fake_impl.sh {{prompt_file}}\nfake-review = sh {FAKES}/fake_review.sh {{prompt_file}}\n")
+            f"fake = sh {FAKES}/fake_impl.sh {{prompt_file}}\nfake-review = sh {FAKES}/fake_review.sh {{prompt_file}}\n"
+            f"fake-score = sh {FAKES}/fake_score.sh {{prompt_file}}\n")
         self.factory("render", str(self.project))
         self.git("add", "-A", cwd=self.project)
         self.git("commit", "-q", "-m", "chore: add factory", cwd=self.project)
@@ -127,6 +128,11 @@ check("state is merged", e.feature_state("alpha")["status"] == "merged")
 check("worktree removed", not (e.tmp / "proj.worktrees" / "alpha").exists())
 body = json.loads((e.gh_dir / "prs.json").read_text())[0]["body"]
 check("PR body has gate table and verdict", "| Gate |" in body and "PASS" in body, body[:300])
+check("small low-risk plan continued on its own", "auto (small, low risk)" in body and any(x["kind"] == "plan" for x in e.runs()), body[:600])
+check("plan document reached dev", "odd/tasks/alpha.md" in e.remote_files("dev"))
+check("delivery record and two scores logged", any(x["kind"] == "feature" and x["merged"] for x in e.runs())
+      and len([x for x in e.runs() if x["kind"] == "score"]) == 2, str(e.runs()))
+check("central telemetry written", (e.tmp / "home" / ".factory" / "telemetry" / "runs.jsonl").exists())
 e.cleanup()
 
 scenario("B. gate fails first, implementer fixes it from the feedback")
@@ -263,6 +269,93 @@ r = e.factory("runners")
 check("runners lists the fake runner", "[fake]" in r.stdout, r.stdout)
 r = e.factory("check", str(e.project), "--run")
 check("check --run exits 0", r.returncode == 0, r.stdout + r.stderr)
+e.cleanup()
+
+
+scenario("P. plan = auto with a large plan: stops for approval, then approve --run delivers it")
+e = Env("p", extra_env={"FAKE_PLAN_SIZE": "large"})
+r = e.factory("go", "papa", "--prompt", "big feature", "--quiet")
+check("go exits 2 at plan-review", r.returncode == 2 and e.feature_state("papa")["status"] == "plan-review", r.stdout + r.stderr)
+check("nothing implemented or opened yet", not any(x["kind"] == "implement" for x in e.runs()) and not e.gh_calls())
+r = e.factory("approve", "papa", "--run", "--quiet")
+check("approve --run merges it", r.returncode == 0 and e.feature_state("papa")["status"] == "merged", r.stdout + r.stderr)
+body = json.loads((e.gh_dir / "prs.json").read_text())[0]["body"]
+check("PR records the human approval", "approved by human" in body, body[:800])
+check("planner ran only once", len([x for x in e.runs() if x["kind"] == "plan"]) == 1)
+e.cleanup()
+
+scenario("Q. red check: tautological tests are rejected, real tests pass")
+e = Env("q", {"test_red_cmd": "sh {files}"}, {"FAKE_TESTS": "tauto"})
+r = e.factory("go", "quebec", "--prompt", "add quebec with tests", "--quiet")
+check("go exits 0", r.returncode == 0, r.stdout + r.stderr)
+reds = [x for x in e.runs() if x["kind"] == "red"]
+check("first red check failed (green on base), second passed (red)", [x["status"] for x in reds] == ["green-on-base", "red"], str(reds))
+check("two implement attempts", len([x for x in e.runs() if x["kind"] == "implement"]) == 2)
+check("no leftover base worktree", not any(p.name.startswith(".red-") for p in (e.tmp / "proj.worktrees").iterdir()))
+e.cleanup()
+
+scenario("R. red check with test_red_missing = fail: no tests means no delivery")
+e = Env("r", {"test_red_missing": "fail", "max_attempts": "2"})
+r = e.factory("go", "romeo", "--prompt", "x", "--quiet")
+check("fails without a PR", r.returncode == 1 and not e.gh_calls() and e.feature_state("romeo")["status"] == "failed", r.stdout + r.stderr)
+e.cleanup()
+
+scenario("S. scorers, forced score, cost and stats")
+e = Env("s", extra_env={"FAKE_EFF": "highly_inefficient"})
+e.factory("go", "sierra", "--prompt", "x", "--quiet")
+scores = [x for x in e.runs() if x["kind"] == "score"]
+eff = [x for x in scores if x["scorer"] == "efficiency"]
+check("efficiency scored 0.2 and failing", eff and eff[0]["score"] == 0.2 and eff[0]["passed"] is False, str(scores))
+check("test-quality passing", any(x["scorer"] == "test-quality" and x["passed"] for x in scores))
+r = e.factory("score", "sierra", "--scorers", "efficiency")
+check("factory score runs on demand", r.returncode == 0 and "highly_inefficient" in r.stdout, r.stdout + r.stderr)
+r = e.factory("stats")
+check("stats shows deliveries, cost per merged PR and scorers", "per merged PR" in r.stdout and "$" in r.stdout and "efficiency" in r.stdout, r.stdout)
+r = e.factory("stats", "--all", "--days", "1")
+check("stats --all reads the central telemetry", r.returncode == 0 and "all projects" in r.stdout, r.stdout + r.stderr)
+e.set_conf({"scoring": "off"})
+e.factory("go", "sierra-two", "--prompt", "x", "--quiet")
+check("scoring = off records no scores", not any(x["kind"] == "score" and x["feature"] == "sierra-two" for x in e.runs()))
+e.cleanup()
+
+scenario("T. budgets: feature cost limit stops the fix loop, daily limit stops the next feature")
+e = Env("t", {"max_feature_cost": "0.04"}, {"FAKE_FIRST_CONTENT": "bad"})
+r = e.factory("go", "tango", "--prompt", "x", "--quiet")
+check("over-budget after one paid attempt", r.returncode == 2 and e.feature_state("tango")["status"] == "over-budget"
+      and len([x for x in e.runs() if x["kind"] == "implement"]) == 1, r.stdout + r.stderr)
+e.set_conf({"max_feature_cost": "0", "daily_cost": "0.01"})
+r = e.factory("go", "tango-two", "--prompt", "x", "--quiet")
+check("daily budget blocks a new feature", r.returncode == 2 and "daily budget" in r.stdout, r.stdout + r.stderr)
+e.factory("queue", "add", "uniform")
+r = e.factory("queue", "run")
+check("queue skips items when the daily budget is spent", "skip" in r.stdout and "uniform.txt" not in e.remote_files("dev"), r.stdout)
+e.cleanup()
+
+scenario("U. improve: needs enough failures, opens a PR on the kit, never merges")
+e = Env("u", extra_env={"FAKE_EFF": "highly_inefficient", "FAKE_TQ": "untested"})
+for name in ("u1", "u2"):
+    e.factory("go", name, "--prompt", "x", "--quiet")
+r = e.factory("improve", "--min-failures", "5")
+check("below the threshold it does nothing", "nothing to do" in r.stdout, r.stdout + r.stderr)
+kit, kit_remote = e.tmp / "kit", e.tmp / "kit-remote.git"
+e.git("init", "-q", "--bare", "-b", "main", str(kit_remote), cwd=e.tmp)
+kit.mkdir()
+e.git("init", "-q", "-b", "main", cwd=kit)
+(kit / "README.md").write_text("kit\n")
+e.git("add", "-A", cwd=kit)
+e.git("commit", "-q", "-m", "chore: kit", cwd=kit)
+e.git("remote", "add", "origin", str(kit_remote), cwd=kit)
+e.git("push", "-q", "origin", "main", cwd=kit)
+(e.tmp / "home" / ".factory" / "runners.conf").write_text(f"fake = sh {FAKES}/fake_impl.sh {{prompt_file}}\n")
+r = e.factory("improve", "--min-failures", "4", "--dry-run")
+check("dry run writes the evidence prompt", "prompt written" in r.stdout and "4 failing" in r.stdout, r.stdout + r.stderr)
+before = len(merges(e))
+r = e.factory("improve", "--min-failures", "4", "--kit", str(kit), "--runner", "fake", "--gate", "true")
+check("improve opens a PR against the kit main", r.returncode == 0 and any(c.startswith("pr create --base main --head improve/") for c in e.gh_calls()), r.stdout + r.stderr)
+check("improve never merges", len(merges(e)) == before)
+check("improvement branch pushed to the kit remote", "improve/" in e.git("branch", "-a", cwd=kit_remote).stdout)
+r = e.factory("improve", "--min-failures", "1", "--dry-run")
+check("processed failures are not reused", "0 failing" in r.stdout, r.stdout)
 e.cleanup()
 
 print(f"\n{len(passed)} passed, {len(failed)} failed")

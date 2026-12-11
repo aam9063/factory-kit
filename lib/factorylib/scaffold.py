@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from .common import (
-    CONF, KIT, TEMPLATE, VERSION, FactoryError, cv, git, has, main_root, read_conf, read_flat, run, say,
+    CONF, KIT, TEMPLATE, VERSION, FactoryError, cv, git, has, is_on, main_root, read_conf, read_flat, run, say,
 )
 
 CORE = ("<!-- factory:core:start -->", "<!-- factory:core:end -->")
@@ -406,7 +406,19 @@ def cmd_check(args):
     else:
         warn("integration_branch not set: automerge is disabled and PRs would target the main branch")
     runners = load_runners(project)
-    for key in ("runner_implement", "runner_review"):
+    keys = ["runner_implement", "runner_review"]
+    if is_on(conf, "scoring"):
+        keys.append("runner_score")
+        from .measure import find_scorer, parse_scorer
+        for name in [n.strip() for n in cv(conf, "scorers").split(",") if n.strip()]:
+            try:
+                scorer = parse_scorer(find_scorer(project, name))
+                ok(f"scorer {name} ({len(scorer['labels'])} labels, sampling {scorer['sampling_rate']:g}%)")
+            except FactoryError as error:
+                fail(str(error))
+    if is_on(conf, "test_red") and not (cv(conf, "test_red_cmd") or conf.get("test")):
+        warn("test_red = on but there is no test or test_red_cmd command")
+    for key in keys:
         name = cv(conf, key)
         template = runners.get(name)
         if not template:

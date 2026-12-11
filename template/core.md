@@ -23,6 +23,7 @@ All of these are true:
 - The behavior is observed correct in the running app, or the reason it cannot be observed is recorded.
 - Evidence is in the feature document Log: command output, screenshot, trace summary or a before/after metric.
 - Typecheck, lint, tests and architecture check from Project commands pass.
+- New or changed tests fail without the change and pass with it. A test that passes on the old code proves nothing.
 - No hard constraint is violated or silenced.
 - No performance regression on the affected path.
 

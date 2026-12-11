@@ -1,5 +1,6 @@
 """Shared helpers for the factory CLI. Python 3 standard library only."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -38,6 +39,24 @@ DEFAULTS = {
     "use_rdd": "on",
     "rdd_agent": "claude-code",
     "allowed_extra": "",
+    # planning stage: off | auto | always
+    "plan": "off",
+    "model_plan": "",
+    # tests must fail on the base code
+    "test_red": "off",
+    "test_red_cmd": "",
+    "test_red_missing": "warn",
+    "test_pattern": r"(^|/)(tests?|__tests__|spec|specs)/|[._-](test|spec)s?\.[A-Za-z0-9]+$|(^|/)test_[^/]+\.py$",
+    # scorers (LLM as a judge after each delivery)
+    "scoring": "off",
+    "scorers": "efficiency,test-quality",
+    "runner_score": "claude-review",
+    "model_score": "",
+    # budgets, 0 means no limit
+    "max_feature_minutes": "0",
+    "max_feature_cost": "0",
+    "daily_minutes": "0",
+    "daily_cost": "0",
 }
 
 _log_lock = threading.Lock()
@@ -165,11 +184,82 @@ def all_states(root):
     return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
 
 
+def factory_home():
+    """Per-user factory folder: runners, scorers and the central telemetry of every project."""
+    return Path(os.environ.get("FACTORY_HOME") or (Path.home() / ".factory"))
+
+
+def telemetry_dir():
+    path = factory_home() / "telemetry"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def read_jsonl(path):
+    path = Path(path)
+    if not path.exists():
+        return []
+    records = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    return records
+
+
 def log_run(root, record):
-    record = {"ts": now(), **record}
+    """Append to the project log and to the central telemetry shared by every project."""
+    record = {"ts": now(), "epoch": round(time.time(), 1), "project": Path(root).name, **record}
+    line = json.dumps(record) + "\n"
     with _log_lock:
         with (fdir(root) / "runs.jsonl").open("a") as handle:
-            handle.write(json.dumps(record) + "\n")
+            handle.write(line)
+        try:
+            with (telemetry_dir() / "runs.jsonl").open("a") as handle:
+                handle.write(line)
+        except OSError:
+            pass
+
+
+def _number(value):
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def parse_usage(output):
+    """Find the agent's final text, cost (USD) and tokens in a runner's output.
+
+    Understands a JSON result object (for example Claude Code with --output-format json) on the
+    last lines, and a plain line a wrapper script can print: FACTORY_USAGE: cost=0.12 tokens=34000.
+    Returns (text, cost or None, tokens or None).
+    """
+    text, cost, tokens = output, None, None
+    candidates = [output.strip()] + list(reversed(output.strip().splitlines()[-30:]))
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if not (candidate.startswith("{") and candidate.endswith("}")):
+            continue
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("result"), str):
+            text = data["result"]
+        cost = _number(data.get("total_cost_usd", data.get("cost_usd")))
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            total = sum(v for k, v in usage.items() if k.endswith("tokens") and _number(v) is not None)
+            tokens = int(total) or None
+        break
+    for line in re.findall(r"^\s*FACTORY_USAGE:\s*(.+)$", output, re.M):
+        for key, value in re.findall(r"(cost|tokens)\s*=\s*([0-9.]+)", line):
+            if key == "cost":
+                cost = float(value)
+            else:
+                tokens = int(float(value))
+    return text, cost, tokens
 
 
 def tail(text, lines=40):

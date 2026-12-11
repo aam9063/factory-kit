@@ -1,13 +1,39 @@
 #!/bin/sh
-# Pretend to be an implementing agent. $1 is the prompt file.
+# Pretend to be an implementing agent (also planner and improvement agent). $1 is the prompt file.
 name=$(basename "$PWD")
+if grep -q "You are the planner" "$1"; then
+  mkdir -p odd/tasks
+  printf '# %s\n\n## Specs\n\n- S1: the file exists\n\n## Tasks\n\n- slice 1\n\n## Log\n' "$name" > "odd/tasks/$name.md"
+  git add -A && git commit -q -m "docs(odd): plan $name"
+  echo "FACTORY_USAGE: cost=0.01 tokens=500"
+  echo "PLAN_SIZE: ${FAKE_PLAN_SIZE:-small}"
+  echo "PLAN_RISK: ${FAKE_PLAN_RISK:-low}"
+  echo "RESULT: DONE"
+  exit 0
+fi
+if grep -q "self-improvement agent" "$1"; then
+  mkdir -p docs
+  echo "## $(date +%F) improvement" >> docs/improvement-log.md
+  git add -A && git commit -q -m "docs: record improvement findings"
+  echo "RESULT: DONE"
+  exit 0
+fi
 if grep -q "Feedback from the previous attempt" "$1"; then
   echo good > "$name.txt"
 else
   echo "${FAKE_FIRST_CONTENT:-good}" > "$name.txt"
 fi
+if [ -n "$FAKE_TESTS" ]; then
+  mkdir -p tests
+  if [ "$FAKE_TESTS" = tauto ] && ! grep -q "do not prove the change" "$1"; then
+    echo "true" > "tests/${name}_test.sh"
+  else
+    echo "grep -q good $name.txt" > "tests/${name}_test.sh"
+  fi
+fi
 date +%s%N > "$name-$$.note"
 git add -A
 git commit -q -m "feat: add $name"
 echo "implemented $name"
+echo "FACTORY_USAGE: cost=${FAKE_COST:-0.05} tokens=1000"
 echo "RESULT: DONE"

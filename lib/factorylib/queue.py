@@ -62,6 +62,10 @@ def run_queue(root, conf, parallel=1, limit=None, quiet=True):
     def worker(item):
         if stop_requested(root):
             return item
+        over = work.budget_problem(root, conf)
+        if over:
+            print(f"skip    {item['id']}  {over}", flush=True)
+            return item
         item["status"] = "running"
         save_item(root, item)
         print(f"start   {item['id']}", flush=True)
@@ -145,6 +149,10 @@ def cmd_autopilot(args):
         if stop_requested(root):
             print("autopilot: STOP file found, stopping.")
             break
+        over = work.budget_problem(root, conf)
+        if over:
+            print(f"autopilot: {over}, stopping.")
+            break
         if args.pull_issues:
             added = pull_issues(root, args.label, 20)
             if added:
@@ -163,28 +171,3 @@ def cmd_autopilot(args):
             break
         time.sleep(args.interval)
     print(f"autopilot: finished after {processed} feature(s).")
-
-
-def cmd_stats(args):
-    root = main_root(args.project)
-    path = fdir(root) / "runs.jsonl"
-    if not path.exists():
-        print("No runs recorded yet.")
-        return
-    groups = {}
-    for line in path.read_text().splitlines():
-        record = json.loads(line)
-        if record["kind"] not in ("implement", "review"):
-            continue
-        key = (record["kind"], record.get("runner", ""), record.get("model") or "default")
-        g = groups.setdefault(key, {"runs": 0, "ok": 0, "seconds": 0.0})
-        g["runs"] += 1
-        g["seconds"] += record.get("seconds", 0)
-        if record["kind"] == "implement":
-            g["ok"] += 1 if record.get("rc") == 0 and record.get("result") != "BLOCKED" and record.get("ahead", 0) > 0 else 0
-        else:
-            g["ok"] += 1 if record.get("verdict") == "PASS" else 0
-    print(f"{'kind':<10} {'runner':<14} {'model':<22} {'runs':>5} {'ok':>5} {'avg s':>8}")
-    for (kind, runner, model), g in sorted(groups.items()):
-        print(f"{kind:<10} {runner:<14} {model:<22} {g['runs']:>5} {g['ok']:>5} {g['seconds'] / g['runs']:>8.1f}")
-    print("\nok = implement runs that exited cleanly with commits, review runs with verdict PASS.")
