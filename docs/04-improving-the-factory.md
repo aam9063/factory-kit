@@ -2,6 +2,8 @@
 
 The factory improves when each repeated failure becomes a constraint.
 
+This guide is the manual loop. `factory improve` automates it from scored deliveries and opens the PR for you: see `07-measurement.md`.
+
 ## The loop
 
 1. An agent fails, or you write "do not do this" in a review.
