@@ -358,6 +358,33 @@ r = e.factory("improve", "--min-failures", "1", "--dry-run")
 check("processed failures are not reused", "0 failing" in r.stdout, r.stdout)
 e.cleanup()
 
+scenario("V. shared board: parallel features see each other's files, overlaps and notes")
+e = Env("v", extra_env={"FAKE_SHARED": "1", "FAKE_NOTE": "added shared.txt helper"})
+e.factory("feature", "victor")
+r = e.factory("run", "victor", "--prompt", "add victor", "--quiet")
+check("victor implemented", r.returncode == 0, r.stdout + r.stderr)
+e.factory("feature", "whiskey")
+e.factory("run", "whiskey", "--prompt", "add whiskey", "--quiet")
+prompts = sorted((e.project / ".factory" / "runs" / "whiskey").glob("*-implement.prompt.md"))
+text = prompts[-1].read_text() if prompts else ""
+check("whiskey's prompt shows victor, its files and its note",
+      "### victor" in text and "shared.txt" in text and "added shared.txt helper from victor" in text, text[-1500:])
+r = e.factory("board")
+check("factory board reports the overlap", "overlaps victor: shared.txt" in r.stdout, r.stdout)
+r = e.factory("ship", "whiskey", "--no-merge")
+body = json.loads((e.gh_dir / "prs.json").read_text())[0]["body"]
+check("PR body lists the overlap", "victor (shared.txt)" in body, body[-900:])
+e.factory("ship", "victor")
+e.factory("go", "xray", "--prompt", "add xray", "--quiet")
+prompts = sorted((e.project / ".factory" / "runs" / "xray").glob("*-implement.prompt.md"))
+text = prompts[0].read_text() if prompts else ""
+check("a later feature sees the merged feature's notes", "Recently merged into dev" in text and "from victor" in text, text[-1500:])
+e.set_conf({"board": "off"})
+e.factory("go", "yankee", "--prompt", "add yankee", "--quiet")
+prompts = sorted((e.project / ".factory" / "runs" / "yankee").glob("*-implement.prompt.md"))
+check("board = off leaves prompts without the board", prompts and "Board notes" not in prompts[0].read_text())
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))

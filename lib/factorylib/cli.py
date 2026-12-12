@@ -8,7 +8,7 @@ from .common import VERSION, FactoryError, print_error
 EPILOG = """\
 Set up a project:   init, onboard, render, check, hooks, sync, sync-all, protect
 Automated work:     feature, run, gates, review, ship, go, approve
-Queue and autopilot: queue add|list|pull|run|clear, autopilot, status
+Queue and autopilot: queue add|list|pull|run|clear, autopilot, status, board
 Measure and improve: stats, score, improve
 Housekeeping:       runners, abort, prune
 Merging the integration branch into the main branch is never automated.
@@ -120,6 +120,10 @@ def build_parser():
     p.add_argument("--quiet", action="store_true")
     project(p)
     p.set_defaults(fn=work.cmd_approve)
+
+    p = sub.add_parser("board", help="shared board: features in progress, overlapping files and agent notes")
+    project(p)
+    p.set_defaults(fn=work.cmd_board)
 
     p = sub.add_parser("status", help="features and queue")
     project(p)

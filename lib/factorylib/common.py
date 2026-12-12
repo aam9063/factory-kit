@@ -39,6 +39,9 @@ DEFAULTS = {
     "use_rdd": "on",
     "rdd_agent": "claude-code",
     "allowed_extra": "",
+    # shared board between parallel features
+    "board": "on",
+    "board_days": "2",
     # planning stage: off | auto | always
     "plan": "off",
     "model_plan": "",

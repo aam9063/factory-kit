@@ -69,6 +69,7 @@ factory queue add "dark mode" --prompt "..."          # or queue several
 factory queue pull                                    # turn GitHub issues labeled "factory" into tasks
 factory queue run --parallel 2
 factory autopilot --pull-issues --max-features 5      # unattended loop, bounded
+factory board                                         # what parallel features change and share
 ```
 
 It merges into your integration branch (`dev`) only. Merging `dev` into `main` is always yours. Read `docs/06-automation.md` before the first run.

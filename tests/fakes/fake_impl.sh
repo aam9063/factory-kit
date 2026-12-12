@@ -32,8 +32,10 @@ if [ -n "$FAKE_TESTS" ]; then
   fi
 fi
 date +%s%N > "$name-$$.note"
+if [ -n "$FAKE_SHARED" ]; then echo "$name" >> shared.txt; fi
 git add -A
 git commit -q -m "feat: add $name"
 echo "implemented $name"
 echo "FACTORY_USAGE: cost=${FAKE_COST:-0.05} tokens=1000"
+if [ -n "$FAKE_NOTE" ]; then printf '## Board notes\n\n- %s from %s\n\n' "$FAKE_NOTE" "$name"; fi
 echo "RESULT: DONE"

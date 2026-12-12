@@ -11,6 +11,7 @@ factory go <feature> --prompt "..."
   -> planner writes odd/tasks/<feature>.md            (plan = auto | always)
      medium, large or high risk? stops at plan-review until: factory approve <feature> --run
   -> implementer runs headless in the worktree        (runner_implement), follows the plan slice by slice
+     its prompt includes the shared board: other features in progress, overlaps, their notes
   -> gates run (typecheck, lint, test, arch_check)    deterministic, no LLM
   -> red check: new tests run against dev's code      they must FAIL there (test_red)
      fail? the output goes back to the implementer, up to max_attempts and the feature budget
@@ -42,6 +43,7 @@ If anything fails, it stops where it is and tells you the state with `factory st
 | `factory queue run [--parallel N] [--limit N]` | Process the queue, one worktree per feature |
 | `factory autopilot [--pull-issues] [--max-features N] [--once]` | Loop: pull issues, run the queue, wait, repeat. Bounded |
 | `factory status` | Features and queue |
+| `factory board` | Features in progress, files that overlap between them, and the notes their agents shared |
 | `factory stats [--all] [--days N]` | Runner, delivery and scorer statistics (see `07-measurement.md`) |
 | `factory score NAME` / `factory improve` | Grade a delivery now / self-improvement PR on the kit |
 | `factory abort NAME` / `prune` | Remove a feature / remove merged ones |
@@ -51,6 +53,21 @@ If anything fails, it stops where it is and tells you the state with `factory st
 | `factory sync-all ROOT [--commit]` | Sync every factory project under a folder |
 
 Create the file `.factory/STOP` while autopilot is running to make it stop after the current batch.
+
+## Shared board (agents that see each other)
+
+Agents in parallel features do not chat. They share through the board, which the factory keeps:
+
+- After every implement run, the factory records the files the branch changed, and any `## Board notes` section the
+  agent wrote at the end of its final message (shared helpers, traps, decisions that affect shared code).
+- Every planner and implementer prompt includes the other features in progress (task, status, files, notes), marks
+  the files that overlap with its own branch, and shows the notes of features merged in the last `board_days` days.
+- The PR body lists overlaps with features still in progress, so you know which PRs may conflict.
+- `factory board` shows the same view to you. `factory prune` clears old records.
+
+This works with every runtime (Claude Code, Pi, Codex), costs no extra agent calls, and leaves a written trace. For
+work where agents must argue in real time (several hypotheses for one hard bug), use Claude Code's agent teams by hand
+instead; they cost several times more tokens. `board = off` disables the board.
 
 ## Safety model
 
@@ -101,9 +118,10 @@ model_review_high = claude-opus-5-5
 - `<project>.worktrees/<feature>/`: the worktrees, next to the project.
 - `.factory/features/*.json`, `.factory/queue/*.json`: state. Git-ignored.
 - `.factory/runs/<feature>/`: every prompt and log of every run. Git-ignored.
+- `.factory/features/board/*.json`: the shared board, one record per feature. Git-ignored.
 - `.factory/runs.jsonl`: one line per run, used by `factory stats`.
 - `~/.factory/telemetry/runs.jsonl`: the same lines from every project, used by `stats --all`, the daily budget and `improve`.
 
 ## Testing the kit itself
 
-`python3 tests/smoke_test.py` runs 78 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.
+`python3 tests/smoke_test.py` runs 84 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.

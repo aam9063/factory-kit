@@ -11,6 +11,7 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
+from . import board
 from .common import (
     FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, parse_usage, read_conf,
     read_jsonl, run, run_dir, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
@@ -264,7 +265,12 @@ def parse_result(text):
     return found[-1] if found else None
 
 
-def compose_implement_prompt(conf, state, task, feedback):
+def changed_files(worktree, bref):
+    """Files changed on the feature branch since it left the base (committed work only)."""
+    return git("diff", "--name-only", f"{bref}...HEAD", cwd=worktree).stdout.split()
+
+
+def compose_implement_prompt(conf, state, task, feedback, board_text=""):
     protected = ", ".join(sorted({cv(conf, "main_branch"), cv(conf, "integration_branch")} - {""}))
     parts = [
         f"""You are running inside the Software Factory, unattended, in an isolated git worktree.
@@ -289,6 +295,8 @@ Follow AGENTS.md and the ODD protocol.
 
 Follow the plan in odd/tasks/{state['name']}.md. Implement it slice by slice, one commit per slice, and record
 the evidence for each spec in its Log. If the plan turns out to be wrong, stop and explain why instead of improvising.""")
+    if board_text:
+        parts.append(board_text)
     if feedback:
         parts.append("## Feedback from the previous attempt (fix this first)\n\n" + feedback)
     return "\n\n".join(parts) + "\n"
@@ -302,14 +310,20 @@ def implement(root, conf, state, task, feedback="", runner=None, model=None, tim
     folder = run_dir(root, state["name"])
     label = stamp()
     prompt_file = folder / f"{label}-implement.prompt.md"
-    prompt_file.write_text(compose_implement_prompt(conf, state, task, feedback))
+    bref = base_ref(root, conf, state["base"])
+    board_text, found = board.context(root, conf, state, changed_files(worktree, bref))
+    if found:
+        log_run(root, {"kind": "overlap", "feature": state["name"], "with": {k: len(v) for k, v in found.items()}})
+    prompt_file.write_text(compose_implement_prompt(conf, state, task, feedback, board_text))
     command = build_command(root, conf, runner, model, prompt_file)
     say(f"  [{state['name']}] implement with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-implement.log", timeout, quiet)
     text, cost, tokens = parse_usage(output)
     result = parse_result(text)
-    ahead = commits_ahead(worktree, base_ref(root, conf, state["base"]))
+    ahead = commits_ahead(worktree, bref)
     dirty = is_dirty(worktree)
+    if board.enabled(conf):
+        board.update(root, state["name"], files=changed_files(worktree, bref), notes=board.parse_notes(text))
     log_run(root, {
         "kind": "implement", "feature": state["name"], "runner": runner, "model": model, "rc": code,
         "seconds": seconds, "result": result, "ahead": ahead, "timed_out": timed_out, "cost": cost, "tokens": tokens,
@@ -353,11 +367,15 @@ def plan_feature(root, conf, state, task, quiet=False):
     folder = run_dir(root, state["name"])
     label = stamp()
     prompt_file = folder / f"{label}-plan.prompt.md"
-    prompt_file.write_text(PLAN_PROMPT.format(branch=state["branch"], base=state["base"], task=task.strip(), name=state["name"]))
+    board_text, _ = board.context(root, conf, state, [])
+    prompt_file.write_text(PLAN_PROMPT.format(branch=state["branch"], base=state["base"], task=task.strip(), name=state["name"])
+                           + ("\n" + board_text + "\n" if board_text else ""))
     command = build_command(root, conf, runner, model, prompt_file)
     say(f"  [{state['name']}] plan with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-plan.log", int(cv(conf, "timeout")), quiet)
     text, cost, tokens = parse_usage(output)
+    if board.enabled(conf):
+        board.update(root, state["name"], notes=board.parse_notes(text))
     size = (re.findall(r"^\s*PLAN_SIZE:\s*(small|medium|large)\b", text, re.M | re.I) or ["large"])[-1].lower()
     risk = (re.findall(r"^\s*PLAN_RISK:\s*(low|high)\b", text, re.M | re.I) or ["high"])[-1].lower()
     doc = f"odd/tasks/{state['name']}.md"
@@ -645,6 +663,8 @@ def compose_pr(root, conf, state, results, review, risk, bref):
         ("high risk" if risk["due"] else "not high risk") + (f" ({risk['reason']})" if risk["reason"] else ""))
     red = state.get("red")
     red_line = "not checked (test_red = off)" if not red else f"{red['status']}: {red['note']}"
+    found = board.overlaps(root, conf, state["name"], changed)
+    overlap_line = "none" if not found else "; ".join(f"{k} ({', '.join(v[:5])})" for k, v in found.items())
     plan = state.get("plan")
     plan_line = "no planning stage" if not plan else (
         f"{plan['size']}, {plan['risk']} risk, approved by {state.get('plan_approved') or 'nobody'} ({plan['doc']})")
@@ -664,6 +684,7 @@ Commits:
 
 - New tests against the base code: {red_line}
 - Plan: {plan_line}
+- Overlaps with features in progress: {overlap_line}
 
 ## Review
 
@@ -1042,4 +1063,13 @@ def cmd_prune(args):
                 cleanup_feature(root, conf, state)
                 removed += 1
     git("worktree", "prune", cwd=root)
+    cutoff = time.time() - float(cv(conf, "board_days") or 2) * 86400
+    for state in all_states(root):
+        if state["status"] in ("merged", "abandoned") and board.read(root, state["name"]).get("epoch", 0) < cutoff:
+            board.remove(root, state["name"])
     print(f"Pruned {removed} finished feature(s).")
+
+
+def cmd_board(args):
+    root = main_root(args.project)
+    print(board.board_text(root, read_conf(root)))
