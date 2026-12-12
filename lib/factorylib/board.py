@@ -5,12 +5,11 @@ feature (files changed on its branch, plus the notes its agent chose to share) a
 into every prompt. Communication goes through files the factory controls, so it works with any runtime, costs no
 extra agent calls, and stays auditable.
 """
-import json
 import re
 import time
 from pathlib import Path
 
-from .common import all_states, cv, fdir, is_on, now
+from .common import all_states, cv, fdir, is_on, now, read_json, write_json
 
 MAX_FILES_SHOWN = 25
 MAX_NOTES_KEPT = 10
@@ -33,13 +32,7 @@ def _path(root, name):
 
 
 def read(root, name):
-    path = _path(root, name)
-    if not path.exists():
-        return {"name": name, "files": [], "notes": []}
-    try:
-        return json.loads(path.read_text())
-    except ValueError:
-        return {"name": name, "files": [], "notes": []}
+    return read_json(_path(root, name)) or {"name": name, "files": [], "notes": []}
 
 
 def update(root, name, files=None, notes=None):
@@ -52,7 +45,7 @@ def update(root, name, files=None, notes=None):
     record["epoch"] = round(time.time(), 1)
     path = _path(root, name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, indent=2) + "\n")
+    write_json(path, record)
     return record
 
 

@@ -3,9 +3,8 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
-from .common import FactoryError, cv, fdir, has, main_root, now, read_conf, run, slugify
+from .common import FactoryError, fdir, has, main_root, now, read_conf, read_json, run, slugify, write_json
 from . import work
 
 
@@ -19,12 +18,13 @@ def list_items(root):
     folder = fdir(root) / "queue"
     if not folder.exists():
         return []
-    return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
+    items = (read_json(p) for p in sorted(folder.glob("*.json")))
+    return [item for item in items if item]
 
 
 def save_item(root, item):
     item["updated"] = now()
-    (queue_dir(root) / f"{item['id']}.json").write_text(json.dumps(item, indent=2) + "\n")
+    write_json(queue_dir(root) / f"{item['id']}.json", item)
 
 
 def add_item(root, title, prompt, runner=None, model=None, issue=None):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .common import (
     KIT, FactoryError, cv, factory_home, fdir, git, has, is_on, log_run, main_root, now, parse_usage, read_conf,
-    read_jsonl, run, run_dir, say, stamp, tail, telemetry_dir,
+    read_jsonl, run, run_dir, say, stamp, tail, telemetry_dir, write_json,
 )
 from . import work
 
@@ -390,13 +390,13 @@ def cmd_improve(args):
             raise FactoryError(f"the improvement agent left uncommitted changes in {worktree}")
         if ahead == 0:
             print("improve: the agent proposed no change.")
-            state_path.write_text(json.dumps({"last_ts": max(f["ts"] for f in failures)}) + "\n")
+            write_json(state_path, {"last_ts": max(f["ts"] for f in failures)})
             return
         gate = run(args.gate, cwd=worktree, timeout=args.timeout)
         if gate.returncode != 0:
             raise FactoryError(f"the kit's own checks failed on {branch} ({args.gate}):\n{tail(gate.stdout + gate.stderr, 20)}\n"
                                f"The branch is kept locally for you to inspect.")
-        state_path.write_text(json.dumps({"last_ts": max(f["ts"] for f in failures)}) + "\n")
+        write_json(state_path, {"last_ts": max(f["ts"] for f in failures)})
         if not has("gh") or git("remote", "get-url", remote, cwd=kit).returncode != 0:
             print(f"improve: {ahead} commit(s) on local branch {branch}. No gh or no remote: review and merge it yourself.")
             return

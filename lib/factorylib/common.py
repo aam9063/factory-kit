@@ -166,25 +166,39 @@ def run_dir(root, slug):
     return path
 
 
-def load_state(root, slug):
-    path = fdir(root) / "features" / f"{slug}.json"
-    if not path.exists():
+def write_json(path, data):
+    """Write JSON atomically, so a parallel reader never sees a half-written file."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    """Parsed JSON, or None when the file is missing or unreadable."""
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
         return None
-    return json.loads(path.read_text())
+
+
+def load_state(root, slug):
+    return read_json(fdir(root) / "features" / f"{slug}.json")
 
 
 def save_state(root, slug, state):
     folder = fdir(root) / "features"
     folder.mkdir(exist_ok=True)
     state["updated"] = now()
-    (folder / f"{slug}.json").write_text(json.dumps(state, indent=2) + "\n")
+    write_json(folder / f"{slug}.json", state)
 
 
 def all_states(root):
     folder = fdir(root) / "features"
     if not folder.exists():
         return []
-    return [json.loads(p.read_text()) for p in sorted(folder.glob("*.json"))]
+    states = (read_json(p) for p in sorted(folder.glob("*.json")))
+    return [s for s in states if s]
 
 
 def factory_home():
