@@ -195,6 +195,7 @@ def build_parser():
     p.add_argument("--print-settings", action="store_true", help="print the VS Code settings and CLI variable that write that file")
     p.add_argument("--inspect", action="store_true", help="show what the file contains (shapes and span names, no content)")
     p.add_argument("--truncate", action="store_true", help="empty the file after a successful import")
+    p.add_argument("--init-prices", action="store_true", help="create or extend ~/.factory/copilot/prices.conf for the AI Credits estimate")
     p.set_defaults(fn=copilot.cmd_import_copilot)
 
     p = sub.add_parser("trust", help="has the factory earned automerge in this project? (trust gate)")

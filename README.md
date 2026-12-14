@@ -365,6 +365,7 @@ factory score add-login             # grade one delivery now
 factory improve                     # failing grades become a PR on the kit (never merged)
 factory improve --project           # ... or a PR on the project's own setup (never merged)
 factory import copilot              # add GitHub Copilot usage (VS Code, CLI) to the same statistics
+factory import copilot --init-prices # model rates, to estimate Copilot AI Credits
 ```
 
 Read `docs/06-automation.md` before the first automated run, and `docs/07-measurement.md` for the feedback loop.
@@ -407,7 +408,7 @@ factory-kit/
 ├── prompts/onboarding.md     prompt for an agent to fill in a project's config
 ├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
 ├── runtimes.yaml             which runtime and model you use for what
-├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (103 checks)
+├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (107 checks)
 ├── docs/                     step-by-step guides
 └── VERSION
 ```

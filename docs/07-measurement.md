@@ -245,8 +245,26 @@ What it does not record, by design: prompts, responses, code, file names and too
 capture content unless you turn it on, and the importer never reads it. On a work laptop, check your company's
 policy anyway, and note that an enterprise can enforce its own telemetry settings over yours.
 
-What it cannot record: money. Premium request costs are visible through GitHub's billing API only for plans you pay
-yourself; when your employer pays, only its administrators see them.
+### AI Credits estimate
+
+Since June 2026 Copilot bills GitHub AI Credits instead of premium requests: each plan includes a monthly amount of
+credits (expressed in USD), and every interaction consumes credits according to its tokens (input, output and cached)
+at the published rate of its model. The importer already records exactly those tokens, per model, so the factory
+can estimate the credits:
+
+```bash
+factory import copilot --init-prices    # creates ~/.factory/copilot/prices.conf with the models you have used
+```
+
+Fill in each model's rates from GitHub's Copilot billing documentation, in USD per 1 million tokens
+(`model = input, output, cached_input`, `*` allowed as a wildcard), and your plan's monthly `allowance`.
+`factory stats --all` then shows the estimated credits per model, for the period and for this month, and the share of
+your allowance used. Run `--init-prices` again after you start using a new model: it appends the new ones.
+
+The kit never hardcodes prices, because they change. The figure is an estimate built from your telemetry and your
+price file, not your bill: the real amount is in GitHub's billing pages, and when your employer pays for the licence
+only its administrators can see it. Plans still on the old premium request billing (some annual Pro and Pro+ plans)
+are not priced by tokens, so the estimate does not apply to them.
 
 The file format of Copilot's exporter is not documented in detail. The importer accepts the two usual shapes (OTLP
 JSON and flat spans). If an import finds nothing, `factory import copilot --inspect` shows the line shapes and span

@@ -275,7 +275,24 @@ def stats_text(records, scope):
             m = models.setdefault(r.get("model") or "unknown", [0, 0])
             m[0] += 1
             m[1] += r.get("input_tokens", 0) + r.get("output_tokens", 0)
-        out += [f"  {name:<28} {count:>5} interactions {tok:>10} tokens" for name, (count, tok) in sorted(models.items(), key=lambda x: -x[1][1])]
+        from .copilot import estimate, load_prices
+        rules, allowance, includes = load_prices()
+        credits, missing = {}, set()
+        for r in copilot:
+            value, lacking = estimate(r, rules, includes)
+            missing |= lacking
+            credits[r.get("model") or "unknown"] = credits.get(r.get("model") or "unknown", 0) + value
+        out += [f"  {name:<28} {count:>5} interactions {tok:>10} tokens" + (f"  ~${credits.get(name, 0):.2f}" if rules else "")
+                for name, (count, tok) in sorted(models.items(), key=lambda x: -x[1][1])]
+        if not rules:
+            out.append("  AI Credits: no prices yet. Run: factory import copilot --init-prices")
+        else:
+            month = time.strftime("%Y-%m")
+            this_month = sum(estimate(r, rules, includes)[0] for r in copilot if str(r.get("ts", "")).startswith(month))
+            line = f"  AI Credits (estimate): ~${sum(credits.values()):.2f} in this period, ~${this_month:.2f} this month"
+            out.append(line + (f" of ${allowance:.2f} included ({100 * this_month / allowance:.0f}%)" if allowance else ""))
+            if missing:
+                out.append("  no price for: " + ", ".join(sorted(missing)) + " (factory import copilot --init-prices)")
         failing = {}
         for r in copilot:
             for tool in r.get("failed_tools", []):

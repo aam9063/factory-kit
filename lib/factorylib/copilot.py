@@ -9,6 +9,7 @@ The exact line format of the file exporter is not documented in detail, so the p
 shapes: OTLP JSON (resourceSpans / scopeSpans / spans) and flat span objects (name, attributes, duration).
 Run `factory import copilot --inspect` to see what the file contains if nothing is imported.
 """
+import fnmatch
 import json
 import os
 import time
@@ -145,10 +146,14 @@ def summarize(trace_id, spans):
     starts = [s["start"] for s in spans if s["start"]]
     ends = [s["start"] + s["seconds"] for s in spans if s["start"] and s["seconds"]]
     seconds = root["seconds"] or ((max(ends) - min(starts)) if starts and ends else 0)
-    models = {}
+    models, by_model = {}, {}
     for s in llm:
         model = s["attrs"].get("gen_ai.response.model") or s["attrs"].get("gen_ai.request.model") or "unknown"
         models[model] = models.get(model, 0) + 1
+        usage = by_model.setdefault(model, [0, 0, 0])
+        usage[0] += int(_num(s["attrs"], "gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens"))
+        usage[1] += int(_num(s["attrs"], "gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens"))
+        usage[2] += int(_num(s["attrs"], "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens"))
     tokens_in = sum(_num(s["attrs"], "gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens") for s in llm)
     tokens_out = sum(_num(s["attrs"], "gen_ai.usage.output_tokens", "gen_ai.usage.completion_tokens") for s in llm)
     cache_read = sum(_num(s["attrs"], "gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens") for s in llm)
@@ -164,7 +169,7 @@ def summarize(trace_id, spans):
         "seconds": round(seconds or 0, 1), "llm_calls": len(llm), "tool_calls": len(tools),
         "tool_errors": sum(1 for s in tools if s["error"]), "failed_tools": failed,
         "input_tokens": int(tokens_in), "output_tokens": int(tokens_out), "cache_read_tokens": int(cache_read),
-        "tokens": int(tokens_in + tokens_out) or None, "cost": None,
+        "tokens": int(tokens_in + tokens_out) or None, "cost": None, "by_model": by_model,
         "error": any(s["error"] for s in llm + agents),
     }
 
@@ -205,6 +210,95 @@ def import_file(path, settle_seconds=120, now=None):
     state_path.parent.mkdir(parents=True, exist_ok=True)
     write_json(state_path, {"traces": sorted(seen)[-MAX_REMEMBERED:], "file": str(path), "last_import": now})
     return records, skipped
+
+
+# ---------------------------------------------------------------- AI Credits estimate
+
+PRICES_HEADER = """# Copilot AI Credits estimate: prices per model, in USD per 1 million tokens.
+# Since June 2026 Copilot bills GitHub AI Credits by tokens (input, output, cached) at the published rate of
+# each model. Copy the rates from GitHub's Copilot billing documentation and keep them up to date: the factory
+# never hardcodes prices because they change.
+#
+# Format:   model = input, output, cached_input
+# The model may use * as a wildcard, for example: claude-sonnet-* = 3, 15, 0.3
+# First matching line wins. Lines starting with # are comments.
+#
+# Monthly AI Credits included in your plan, in USD (for "this month: X of Y").
+allowance = 0
+# Whether the input tokens Copilot reports already include the cached ones (OpenTelemetry GenAI convention: yes).
+input_includes_cache = yes
+"""
+
+
+def prices_path():
+    return factory_home() / "copilot" / "prices.conf"
+
+
+def load_prices():
+    """(list of (pattern, input, output, cached)), allowance, input_includes_cache). Empty when no file."""
+    path = prices_path()
+    rules, allowance, includes = [], 0.0, True
+    if not path.exists():
+        return rules, allowance, includes
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip() if not raw.strip().startswith("#") else ""
+        if not line or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key == "allowance":
+            allowance = float(value or 0)
+        elif key == "input_includes_cache":
+            includes = value.lower() in ("yes", "on", "true", "1")
+        else:
+            parts = [p.strip() for p in value.split(",") if p.strip()]
+            try:
+                numbers = [float(p) for p in parts[:3]]
+            except ValueError:
+                continue
+            if len(numbers) >= 2:  # without a cached rate, cached input is priced as normal input
+                rules.append((key, numbers[0], numbers[1], numbers[2] if len(numbers) == 3 else numbers[0]))
+    return rules, allowance, includes
+
+
+def price_for(model, rules):
+    for pattern, inp, out, cached in rules:
+        if fnmatch.fnmatchcase(model, pattern) or model == pattern:
+            return inp, out, cached
+    return None
+
+
+def estimate(record, rules, includes_cache=True):
+    """Estimated credits (USD) of one copilot record, and the models without a price."""
+    usage = record.get("by_model") or {record.get("model") or "unknown": [
+        record.get("input_tokens", 0), record.get("output_tokens", 0), record.get("cache_read_tokens", 0)]}
+    total, missing = 0.0, set()
+    for model, (inp, out, cached) in usage.items():
+        price = price_for(model, rules)
+        if not price:
+            if inp or out:
+                missing.add(model)
+            continue
+        fresh = max(inp - cached, 0) if includes_cache else inp
+        total += (fresh * price[0] + cached * price[2] + out * price[1]) / 1_000_000
+    return total, missing
+
+
+def init_prices(records):
+    path = prices_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    models = sorted({m for r in records if r.get("kind") == "copilot" for m in (r.get("by_model") or {r.get("model"): 0})})
+    if path.exists():
+        rules, _, _ = load_prices()
+        missing = [m for m in models if m and not price_for(m, rules)]
+        if missing:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write("\n# Models seen since the last time (fill in their rates)\n")
+                handle.writelines(f"# {m} = input, output, cached_input\n" for m in missing)
+        return path, missing
+    lines = [PRICES_HEADER, "", "# Models seen in your Copilot telemetry (fill in their rates and remove the #):"]
+    lines += [f"# {m} = input, output, cached_input" for m in models if m] or ["# (none yet: run factory import copilot first)"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, models
 
 
 # ---------------------------------------------------------------- commands
@@ -257,6 +351,12 @@ def cmd_import_copilot(args):
         return
     if args.inspect:
         print(inspect(path))
+        return
+    if args.init_prices:
+        from .common import read_jsonl
+        target, models = init_prices(read_jsonl(telemetry_dir() / "runs.jsonl"))
+        print(f"Prices file: {target}")
+        print("Models to fill in: " + (", ".join(models) if models else "none"))
         return
     records, skipped = import_file(path)
     if not path.exists():

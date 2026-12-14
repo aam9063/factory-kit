@@ -476,6 +476,19 @@ r = e.factory("import", "copilot", "--print-settings")
 check("print-settings gives the file exporter settings", '"github.copilot.chat.otel.exporterType": "file"' in r.stdout and "COPILOT_OTEL_FILE_EXPORTER_PATH" in r.stdout, r.stdout)
 r = e.factory("import", "copilot", "--inspect")
 check("inspect shows shapes and span names", "Spans recognized: 4" in r.stdout and "execute_tool runTests" in r.stdout, r.stdout)
+r = e.factory("stats", "--all")
+check("without prices, stats asks for them", "factory import copilot --init-prices" in r.stdout, r.stdout)
+r = e.factory("import", "copilot", "--init-prices")
+prices = e.tmp / "home" / ".factory" / "copilot" / "prices.conf"
+check("init-prices lists the models seen", r.returncode == 0 and "# gpt-5-mini = input" in prices.read_text() and "claude-sonnet" in r.stdout, r.stdout + r.stderr)
+prices.write_text(prices.read_text() + "allowance = 10\ngpt-5-* = 1, 8, 0.1\nclaude-sonnet = 3, 15\n")
+r = e.factory("stats", "--all")
+# gpt-5-mini: (1200-600)*1 + 600*0.1 + 300*8 = 3060 per 1M = 0.00306 ; claude: 500*3 + 50*15 = 2250 per 1M = 0.00225
+check("credits estimated with the allowance", "AI Credits (estimate): ~$0.01 in this period" in r.stdout and "of $10.00 included" in r.stdout, r.stdout)
+sys.path.insert(0, str(KIT / "lib"))
+from factorylib.copilot import estimate as _est
+value, missing = _est({"by_model": {"gpt-5-mini": [1200, 300, 600], "other": [10, 10, 0]}}, [("gpt-5-*", 1, 8, 0.1)], True)
+check("estimate math: cached input at the cached rate, unknown models reported", abs(value - 0.00306) < 1e-9 and missing == {"other"}, str((value, missing)))
 e.cleanup()
 
 print(f"\n{len(passed)} passed, {len(failed)} failed")
