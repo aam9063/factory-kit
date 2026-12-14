@@ -215,6 +215,46 @@ factory improve --project --dry-run     # writes the task with the evidence
 factory improve --project               # needs 10 unused failing grades (--min-failures)
 ```
 
+## 11. GitHub Copilot telemetry (`factory import copilot`)
+
+Work you do in Copilot Chat (VS Code) or Copilot CLI can join the same statistics, with no server, collector or
+Docker: Copilot writes its OpenTelemetry data to a local JSON-lines file, and the factory imports it.
+
+1. Print the settings with the right path for your machine, and paste them into VS Code's `settings.json`:
+
+   ```bash
+   factory import copilot --print-settings
+   ```
+
+   They turn on `github.copilot.chat.otel.enabled`, set `exporterType` to `file` and `outfile` to
+   `~/.factory/copilot/otel.jsonl`, and keep `captureContent` off. For Copilot CLI, set the
+   `COPILOT_OTEL_FILE_EXPORTER_PATH` variable it prints.
+2. Use Copilot as usual. Then import:
+
+   ```bash
+   factory import copilot              # new interactions only, safe to run any time
+   factory import copilot --truncate   # also empties the file afterwards
+   factory stats --all                 # shows a "Copilot (imported)" section
+   ```
+
+Each agent interaction (one trace) becomes one record with kind `copilot`: main model, input and output tokens,
+tokens served from cache, duration, model calls, tool calls, and which tools failed. Interactions still running are
+left for the next import. Already imported traces are remembered, so nothing is counted twice.
+
+What it does not record, by design: prompts, responses, code, file names and tool arguments. Copilot does not
+capture content unless you turn it on, and the importer never reads it. On a work laptop, check your company's
+policy anyway, and note that an enterprise can enforce its own telemetry settings over yours.
+
+What it cannot record: money. Premium request costs are visible through GitHub's billing API only for plans you pay
+yourself; when your employer pays, only its administrators see them.
+
+The file format of Copilot's exporter is not documented in detail. The importer accepts the two usual shapes (OTLP
+JSON and flat spans). If an import finds nothing, `factory import copilot --inspect` shows the line shapes and span
+names (never the content), which is what is needed to adjust the parser.
+
+To import automatically, schedule `factory import copilot` (Windows Task Scheduler, cron or launchd), for example
+once an hour.
+
 ## What this does not do (yet)
 
 - It does not measure the escape rate (bugs found after merge). Until it does, note reverts and hotfixes in the

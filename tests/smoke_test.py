@@ -443,6 +443,41 @@ r = e.factory("improve", "--project", "--min-failures", "1", "--dry-run")
 check("processed failures are not reused", "0 failing" in r.stdout, r.stdout)
 e.cleanup()
 
+scenario("BB. import copilot: OpenTelemetry file from VS Code becomes telemetry, without content")
+e = Env("bb")
+otel = e.tmp / "home" / ".factory" / "copilot" / "otel.jsonl"
+otel.parent.mkdir(parents=True, exist_ok=True)
+def attr(k, v):
+    return {"key": k, "value": {"intValue": str(v)} if isinstance(v, int) else {"stringValue": v}}
+t0 = 1_765_000_000 * 10**9
+otlp = {"resourceSpans": [{"scopeSpans": [{"spans": [
+    {"traceId": "t1", "spanId": "a", "name": "invoke_agent copilot", "startTimeUnixNano": str(t0), "endTimeUnixNano": str(t0 + 9 * 10**9),
+     "attributes": [attr("gen_ai.operation.name", "invoke_agent"), attr("gen_ai.agent.name", "copilot")]},
+    {"traceId": "t1", "spanId": "b", "parentSpanId": "a", "name": "chat gpt-5-mini", "startTimeUnixNano": str(t0), "endTimeUnixNano": str(t0 + 3 * 10**9),
+     "attributes": [attr("gen_ai.operation.name", "chat"), attr("gen_ai.response.model", "gpt-5-mini"),
+                    attr("gen_ai.usage.input_tokens", 1200), attr("gen_ai.usage.output_tokens", 300), attr("gen_ai.usage.cache_read.input_tokens", 600)]},
+    {"traceId": "t1", "spanId": "c", "parentSpanId": "a", "name": "execute_tool runTests", "startTimeUnixNano": str(t0 + 4 * 10**9),
+     "endTimeUnixNano": str(t0 + 5 * 10**9), "status": {"code": 2}, "attributes": [attr("gen_ai.operation.name", "execute_tool"), attr("gen_ai.tool.name", "runTests")]},
+]}]}]}
+flat = {"traceId": "t2", "id": "x", "name": "chat claude-sonnet", "timestamp": 1_765_000_100 * 10**6, "duration": 2_000_000,
+        "attributes": {"gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-sonnet", "gen_ai.usage.input_tokens": 500, "gen_ai.usage.output_tokens": 50}}
+otel.write_text(json.dumps(otlp) + "\n" + json.dumps(flat) + "\n" + json.dumps({"resourceMetrics": []}) + "\n")
+r = e.factory("import", "copilot")
+check("imports both span shapes", r.returncode == 0 and "Imported 2 Copilot interaction(s)" in r.stdout, r.stdout + r.stderr)
+tele = [json.loads(l) for l in (e.tmp / "home" / ".factory" / "telemetry" / "runs.jsonl").read_text().splitlines()]
+rec = [x for x in tele if x.get("kind") == "copilot" and x["trace"] == "t1"]
+check("agent interaction summarized: model, tokens, failed tool", rec and rec[0]["model"] == "gpt-5-mini" and rec[0]["input_tokens"] == 1200
+      and rec[0]["tool_errors"] == 1 and rec[0]["failed_tools"] == ["runTests"] and rec[0]["seconds"] == 9.0, str(rec))
+r = e.factory("import", "copilot")
+check("a second import adds nothing", "Imported 0" in r.stdout and "2 already imported" in r.stdout, r.stdout)
+r = e.factory("stats", "--all")
+check("stats --all shows the Copilot section", "Copilot (imported)" in r.stdout and "gpt-5-mini" in r.stdout and "failing tools: runTests 1" in r.stdout, r.stdout)
+r = e.factory("import", "copilot", "--print-settings")
+check("print-settings gives the file exporter settings", '"github.copilot.chat.otel.exporterType": "file"' in r.stdout and "COPILOT_OTEL_FILE_EXPORTER_PATH" in r.stdout, r.stdout)
+r = e.factory("import", "copilot", "--inspect")
+check("inspect shows shapes and span names", "Spans recognized: 4" in r.stdout and "execute_tool runTests" in r.stdout, r.stdout)
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))

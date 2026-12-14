@@ -258,6 +258,31 @@ def stats_text(records, scope):
             counts = {k: reds.count(k) for k in sorted(set(reds))}
             out.append("  red check: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
 
+    copilot = [r for r in records if r.get("kind") == "copilot"]
+    if copilot:
+        tokens_in = sum(r.get("input_tokens", 0) for r in copilot)
+        tokens_out = sum(r.get("output_tokens", 0) for r in copilot)
+        cached = sum(r.get("cache_read_tokens", 0) for r in copilot)
+        tools = sum(r.get("tool_calls", 0) for r in copilot)
+        tool_errors = sum(r.get("tool_errors", 0) for r in copilot)
+        out += ["", "Copilot (imported)",
+                f"  interactions {len(copilot)}, model calls {sum(r.get('llm_calls', 0) for r in copilot)}, "
+                f"average {_avg([r.get('seconds') for r in copilot]):.1f} s",
+                f"  tokens: {tokens_in} in, {tokens_out} out" + (f", {100 * cached / tokens_in:.0f}% of input from cache" if tokens_in else ""),
+                f"  tool calls {tools}, failed {tool_errors}" + (f" ({100 * tool_errors / tools:.0f}%)" if tools else "")]
+        models = {}
+        for r in copilot:
+            m = models.setdefault(r.get("model") or "unknown", [0, 0])
+            m[0] += 1
+            m[1] += r.get("input_tokens", 0) + r.get("output_tokens", 0)
+        out += [f"  {name:<28} {count:>5} interactions {tok:>10} tokens" for name, (count, tok) in sorted(models.items(), key=lambda x: -x[1][1])]
+        failing = {}
+        for r in copilot:
+            for tool in r.get("failed_tools", []):
+                failing[tool] = failing.get(tool, 0) + 1
+        if failing:
+            out.append("  failing tools: " + ", ".join(f"{k} {v}" for k, v in sorted(failing.items(), key=lambda x: -x[1])[:8]))
+
     scores = [r for r in records if r.get("kind") == "score" and r.get("score") is not None]
     if scores:
         out += ["", "Scorers", f"  {'scorer':<16} {'runs':>5} {'pass %':>7} {'avg':>6}"]

@@ -237,6 +237,7 @@ uses the numbers to decide how much autonomy to give, and turns repeated failure
 ```mermaid
 flowchart LR
     D["Deliveries"] --> T[("Telemetry<br/>project + ~/.factory")]
+    CP["Copilot Chat / CLI<br/>OpenTelemetry file"] -- "factory import copilot" --> T
     T --> SC["Scorers<br/>efficiency, test-quality"]
     SC --> T
     T --> ST["factory stats<br/>minutes and cost per merged PR,<br/>first-pass rate, pass rates"]
@@ -251,7 +252,8 @@ flowchart LR
 ```
 
 - **Telemetry.** Every plan, implement, review, verification, score and delivery writes one JSON line, locally and
-  to `~/.factory/telemetry`. Cost and tokens are recorded when the runner reports them.
+  to `~/.factory/telemetry`. Cost and tokens are recorded when the runner reports them. Work done directly in
+  GitHub Copilot (VS Code or CLI) can join it with `factory import copilot`, from a local file, without a server.
 - **Scorers.** LLM-as-a-judge rubrics (`scorers/*.md`) grade each delivery from 0 to 1 and explain the dominant
   problem and its likely fixable cause. Sampling keeps the cost under control.
 - **Trust gate.** Automerge opens only after enough recent deliveries passed on the first try and scored well. If
@@ -362,6 +364,7 @@ factory prose                       # tokens your instructions cost per conversa
 factory score add-login             # grade one delivery now
 factory improve                     # failing grades become a PR on the kit (never merged)
 factory improve --project           # ... or a PR on the project's own setup (never merged)
+factory import copilot              # add GitHub Copilot usage (VS Code, CLI) to the same statistics
 ```
 
 Read `docs/06-automation.md` before the first automated run, and `docs/07-measurement.md` for the feedback loop.
@@ -387,7 +390,8 @@ factory-kit/
 │   ├── work.py               worktrees, plan, implement, gates, red check, verify, review, ship, budgets
 │   ├── board.py              shared board between parallel features
 │   ├── queue.py              queue, GitHub issue intake, autopilot
-│   └── measure.py            telemetry, scorers, stats, trust gate, prose budget, improve
+│   ├── measure.py            telemetry, scorers, stats, trust gate, prose budget, improve
+│   └── copilot.py            imports GitHub Copilot OpenTelemetry files into the telemetry
 ├── runners.conf              how to call each agent CLI headless
 ├── scorers/                  rubrics that grade each delivery (efficiency, test-quality)
 ├── template/
@@ -403,7 +407,7 @@ factory-kit/
 ├── prompts/onboarding.md     prompt for an agent to fill in a project's config
 ├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
 ├── runtimes.yaml             which runtime and model you use for what
-├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (97 checks)
+├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (103 checks)
 ├── docs/                     step-by-step guides
 └── VERSION
 ```
@@ -419,5 +423,5 @@ factory-kit/
 | `docs/04-improving-the-factory.md` | Turn failures into rules by hand and propagate improvements |
 | `docs/05-open-questions.md` | What could not be confirmed in the documentation |
 | `docs/06-automation.md` | The automation: pipeline, commands, shared board, safety model, setup checklist |
-| `docs/07-measurement.md` | Planning gate, red check, budgets, scorers, stats, trust gate, prose budget, verification, improve |
+| `docs/07-measurement.md` | Planning gate, red check, budgets, scorers, stats, trust gate, prose budget, verification, improve, Copilot telemetry |
 | `docs/improvement-log.md` | What each self-improvement run changed and why |

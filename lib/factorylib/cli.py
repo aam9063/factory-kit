@@ -2,14 +2,14 @@
 import argparse
 import sys
 
-from . import measure, queue, scaffold, work
+from . import copilot, measure, queue, scaffold, work
 from .common import VERSION, FactoryError, print_error
 
 EPILOG = """\
 Set up a project:   init, onboard, render, check, hooks, sync, sync-all, protect
 Automated work:     feature, run, gates, review, ship, go, approve
 Queue and autopilot: queue add|list|pull|run|clear, autopilot, status, board
-Measure and improve: stats, score, trust, prose, improve
+Measure and improve: stats, score, trust, prose, improve, import copilot
 Housekeeping:       runners, abort, prune
 Merging the integration branch into the main branch is never automated.
 """
@@ -188,6 +188,14 @@ def build_parser():
     p.add_argument("--dry-run", action="store_true", help="only write the prompt with the evidence")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=measure.cmd_improve)
+
+    p = sub.add_parser("import", help="import external telemetry into ~/.factory/telemetry (copilot: VS Code Copilot Chat and Copilot CLI)")
+    p.add_argument("source", choices=["copilot"])
+    p.add_argument("--file", help="JSON-lines file written by Copilot's OpenTelemetry file exporter (default: ~/.factory/copilot/otel.jsonl)")
+    p.add_argument("--print-settings", action="store_true", help="print the VS Code settings and CLI variable that write that file")
+    p.add_argument("--inspect", action="store_true", help="show what the file contains (shapes and span names, no content)")
+    p.add_argument("--truncate", action="store_true", help="empty the file after a successful import")
+    p.set_defaults(fn=copilot.cmd_import_copilot)
 
     p = sub.add_parser("trust", help="has the factory earned automerge in this project? (trust gate)")
     project(p)
