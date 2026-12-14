@@ -444,6 +444,88 @@ def red_check(root, conf, state, quiet=False):
         git("worktree", "prune", cwd=root)
 
 
+# ---------------------------------------------------------------- runtime verification
+
+VERIFY_PROMPT = """You are the verifier in an automated software factory. Check that the change works when the
+application actually runs, like a demanding user would. You cannot edit files. Do not try to.
+
+Branch: {branch} (based on {base})
+
+## What the change is supposed to do
+
+{task}
+
+## Changed files
+
+{files}
+
+## How to run the application
+
+{start}
+
+## What to do
+
+1. Start the application as described (in the background), and wait until it answers.
+2. Exercise every behavior the change touches, through the real interface: a browser tool if you have one, otherwise
+   HTTP requests or the CLI. Try edge cases: empty and very long input, invalid input, repeated clicks, going back,
+   reloading, keyboard only, a narrow window.
+3. Look for crashes, console errors, failed requests, broken layout, wrong data, and regressions next to the change.
+4. Stop the application.
+
+Report what you did and what you saw, with evidence (commands, URLs, errors). End with exactly one line:
+VERIFY: PASS, VERIFY: FAIL or VERIFY: SKIPPED (only when the application cannot start for reasons outside the change).
+"""
+
+
+def verify_feature(root, conf, state, task, quiet=False):
+    """Run the verify command and, if enabled, an agent that uses the running app. None when both are off."""
+    command = cv(conf, "verify")
+    agent = is_on(conf, "verify_agent")
+    if not command and not agent:
+        return None
+    worktree = Path(state["worktree"])
+    folder = run_dir(root, state["name"])
+    timeout = int(cv(conf, "timeout"))
+    if command:
+        say(f"  [{state['name']}] verify: {command}", quiet)
+        start = time.time()
+        try:
+            res = run(command, cwd=worktree, timeout=timeout)
+            code, out = res.returncode, res.stdout + res.stderr
+        except subprocess.TimeoutExpired:
+            code, out = 124, f"verify timed out after {timeout} s"
+        (folder / f"{stamp()}-verify.log").write_text(out)
+        log_run(root, {"kind": "verify", "feature": state["name"], "mode": "command", "rc": code, "seconds": wait_seconds(start)})
+        if code != 0:
+            return {"ok": False, "status": "failed", "note": f"verify command failed (exit {code})", "detail": tail(out, 40)}
+    if not agent:
+        return {"ok": True, "status": "passed", "note": "verify command passed"}
+    bref = base_ref(root, conf, state["base"])
+    files = changed_files(worktree, bref)
+    label = stamp()
+    prompt_file = folder / f"{label}-verify.prompt.md"
+    prompt_file.write_text(VERIFY_PROMPT.format(
+        branch=state["branch"], base=state["base"], task=task.strip()[:4000],
+        files="\n".join(f"- {f}" for f in files[:60]) or "(none)",
+        start=cv(conf, "verify_start") or "Not configured. Use the project's README and package scripts to find out."))
+    runner, model = cv(conf, "runner_verify"), cv(conf, "model_verify")
+    command = build_command(root, conf, runner, model, prompt_file)
+    say(f"  [{state['name']}] verify with agent '{runner}'", quiet)
+    code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-verify.md", timeout, quiet)
+    text, cost, tokens = parse_usage(output)
+    found = re.findall(r"^\s*VERIFY:\s*(PASS|FAIL|SKIPPED)\b", text, re.M | re.I)
+    verdict = found[-1].upper() if found and code == 0 else "SKIPPED"
+    log_run(root, {"kind": "verify", "feature": state["name"], "mode": "agent", "runner": runner, "model": model, "rc": code,
+                   "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens})
+    if is_dirty(worktree):  # the verifier must not leave anything behind for the next commit
+        git("checkout", "--", ".", cwd=worktree)
+        git("clean", "-fdq", cwd=worktree)
+    if verdict == "FAIL":
+        return {"ok": False, "status": "failed", "note": "the verifier found problems in the running app", "detail": tail(text, 60)}
+    note = "verifier passed" if verdict == "PASS" else ("verifier could not run the app" if not timed_out else "verifier timed out")
+    return {"ok": True, "status": verdict.lower(), "note": note}
+
+
 # ---------------------------------------------------------------- gates
 
 def run_gates(cwd, conf, timeout=1800):
@@ -539,6 +621,12 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
                         "\n\nWrite tests that fail without your change and pass with it. Do not keep tautological tests."
                         if red["status"] == "green-on-base" else
                         "Test check failed: " + red["note"] + ". Add tests that prove the change.")
+        if not problems:
+            verified = verify_feature(root, conf, state, task, quiet)
+            if verified is not None:
+                state["verify"] = {k: verified[k] for k in ("ok", "status", "note")}
+                if not verified["ok"]:
+                    problems.append("Runtime verification failed: " + verified["note"] + ".\n\n" + verified.get("detail", ""))
         if not problems:
             state.update(status="implemented", gates=results, note=f"implemented in {attempt} attempt(s)")
             save_state(root, state["name"], state)
@@ -663,6 +751,8 @@ def compose_pr(root, conf, state, results, review, risk, bref):
         ("high risk" if risk["due"] else "not high risk") + (f" ({risk['reason']})" if risk["reason"] else ""))
     red = state.get("red")
     red_line = "not checked (test_red = off)" if not red else f"{red['status']}: {red['note']}"
+    verified = state.get("verify")
+    verify_line = "not configured" if not verified else f"{verified['status']}: {verified['note']}"
     found = board.overlaps(root, conf, state["name"], changed)
     overlap_line = "none" if not found else "; ".join(f"{k} ({', '.join(v[:5])})" for k, v in found.items())
     plan = state.get("plan")
@@ -683,6 +773,7 @@ Commits:
 {gates_table(results)}
 
 - New tests against the base code: {red_line}
+- Runtime verification: {verify_line}
 - Plan: {plan_line}
 - Overlaps with features in progress: {overlap_line}
 
@@ -811,6 +902,12 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
     if not allowed:
         why = "automerge is off, or the PR does not target the integration branch, or --no-merge was given"
         return finish(root, state, "pr-open", f"PR opened, not merged ({why}).", pr_url=url)
+    if is_on(conf, "trust_gate"):
+        from .measure import trust_check
+        trusted, why = trust_check(root, conf)
+        log_run(root, {"kind": "trust", "feature": state["name"], "ok": trusted, "why": why})
+        if not trusted:
+            return finish(root, state, "pr-open", f"PR opened, not merged: trust gate not met yet ({why}). Review and merge it yourself.", pr_url=url)
 
     # Hard guard: ask GitHub what the PR really targets. Never merge anything into the main branch.
     info = gh_json(["pr", "view", url, "--json", "baseRefName"], root) or {}

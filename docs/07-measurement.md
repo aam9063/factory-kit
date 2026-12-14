@@ -1,4 +1,4 @@
-# 07. Measurement and self-improvement
+# 07. Measurement, trust and self-improvement
 
 The automation in `06-automation.md` delivers features. This part makes the factory better over time: it plans
 before big changes, refuses tests that prove nothing, stops when it spends too much, grades every delivery, and turns
@@ -154,6 +154,66 @@ Everything is local, so use your machine's scheduler. Examples:
 
 On Windows, a Task Scheduler task with `python3 %USERPROFILE%\factory-kit\bin\factory improve`. The machine must be
 on at that time; if it is not, the next run picks up the same failures.
+
+## 7. Trust gate (`trust_gate`)
+
+"Don't automate a bad loop." Automerge is something a project earns. With `trust_gate = on`, `factory ship` merges
+into the integration branch only when the last `trust_window` deliveries of this project show:
+
+- at least `trust_min_deliveries` deliveries,
+- a first-pass rate (one implement attempt, one review cycle, PR opened or merged) of at least `trust_first_pass`,
+- when scores exist, a scorer pass rate of at least `trust_scorer_pass`.
+
+Until then every PR stays open for you to review and merge. `factory trust` shows where the project stands. If
+quality drops later, the gate closes again on its own.
+
+## 8. Prose budget (`prose_budget`)
+
+Every conversation pays, in tokens, for `AGENTS.md`, `CLAUDE.md` and the description of every skill, whether the
+agent needs them or not, and agents can still ignore them. `factory prose` lists what each file costs (about one token
+per four characters). `factory check` warns above `prose_budget`.
+
+The fix is to move rules down the pyramid, from the most expensive layer to the cheapest:
+
+| Layer | Cost per conversation | Can the agent ignore it? |
+|---|---|---|
+| Codebase and API design (a safer API, a generator, a script) | none | no |
+| Types and static analysis (a type, a lint rule) | none | no |
+| Tests and runtime verification | none | no |
+| Gates and CI | none | no |
+| Prose (AGENTS.md, rules, skills) | every conversation | yes |
+| Human review | your time | not applicable |
+
+`factory improve` (kit and project) must name the layer of every change it makes, prefer the cheapest one that
+works, report the net change in prose tokens, and delete prose that a check now enforces.
+
+## 9. Runtime verification (`verify`, `verify_agent`)
+
+Gates prove the code compiles and the tests pass. Verification proves the app works when it runs. Both run after
+the gates and the red check, and a failure goes back to the implementer like a failing gate.
+
+- `verify`: a command that builds, starts and exercises the app, and exits non-zero on problems, for example
+  `npx playwright test`. Deterministic and cheap: prefer it.
+- `verify_agent = on`: an agent (`runner_verify`, default `claude-verify`) starts the app with `verify_start` and
+  uses it like a demanding user: the changed flows, edge cases, invalid input, reloads, console errors. It ends with
+  `VERIFY: PASS`, `FAIL` or `SKIPPED`. It cannot edit files, and anything it leaves in the worktree is removed before
+  the next commit. It costs one agent call per attempt, so turn it on for UI-heavy projects.
+
+The result appears in the PR body. Property-based tests (fast-check, Hypothesis) complement both: the
+`test-quality` scorer values them for logic with many possible inputs.
+
+## 10. Improving a project (`factory improve --project`)
+
+The kit-level `improve` leaves project-specific causes as recommendations. With `--project`, the evidence comes
+from this project's scored deliveries, and the fix lands in the project itself: a missing setup or verify command,
+a script or generator, a test helper, a lint rule, the Feature Map, and only as a last resort the "Project notes" of
+AGENTS.md. It runs as a normal delivery (plan, implement, gates, review) and opens a PR into the integration branch
+that the factory never merges. Its own runs are never counted as evidence for the next improvement.
+
+```bash
+factory improve --project --dry-run     # writes the task with the evidence
+factory improve --project               # needs 10 unused failing grades (--min-failures)
+```
 
 ## What this does not do (yet)
 

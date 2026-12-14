@@ -16,6 +16,8 @@ Judge only the tests in the final diff, against the behavior the diff changes an
   a "red" record when the factory ran the new tests against the base code: status red means they failed there
   (good), green-on-base means they passed there (they prove nothing).
 - Edge cases: empty and boundary inputs, error paths, permissions, concurrency, time zones, where relevant.
+  For logic with many possible inputs (parsers, formatters, calculations), a property-based test (for example
+  fast-check or Hypothesis) that asserts an invariant over generated inputs is stronger than a few hand-picked cases.
 - Tautological tests: asserting a mock returns what it was told to return, snapshot tests of trivial output,
   tests that restate the implementation line by line.
 - Brittleness: tests coupled to private details, exact log text, ordering that is not part of the contract.

@@ -39,6 +39,20 @@ DEFAULTS = {
     "use_rdd": "on",
     "rdd_agent": "claude-code",
     "allowed_extra": "",
+    # trust gate: automerge only after the factory has earned it in this project
+    "trust_gate": "off",
+    "trust_window": "10",
+    "trust_min_deliveries": "5",
+    "trust_first_pass": "0.6",
+    "trust_scorer_pass": "0.8",
+    # prose budget: tokens of instructions every conversation pays for (approximate, chars / 4)
+    "prose_budget": "6000",
+    # runtime verification after the gates
+    "verify": "",
+    "verify_agent": "off",
+    "verify_start": "",
+    "runner_verify": "claude-verify",
+    "model_verify": "",
     # shared board between parallel features
     "board": "on",
     "board_days": "2",

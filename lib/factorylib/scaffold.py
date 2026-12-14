@@ -416,6 +416,15 @@ def cmd_check(args):
                 ok(f"scorer {name} ({len(scorer['labels'])} labels, sampling {scorer['sampling_rate']:g}%)")
             except FactoryError as error:
                 fail(str(error))
+    from .measure import prose_report
+    _, prose_total = prose_report(project)
+    budget = int(cv(conf, "prose_budget") or 0)
+    if budget and prose_total > budget:
+        warn(f"instructions cost about {prose_total} tokens per conversation (budget {budget}). See: factory prose")
+    else:
+        ok(f"instructions cost about {prose_total} tokens per conversation (budget {budget})")
+    if is_on(conf, "verify_agent") and not cv(conf, "verify_start"):
+        warn("verify_agent = on but verify_start is empty: the verifier has to guess how to run the app")
     if is_on(conf, "test_red") and not (cv(conf, "test_red_cmd") or conf.get("test")):
         warn("test_red = on but there is no test or test_red_cmd command")
     for key in keys:

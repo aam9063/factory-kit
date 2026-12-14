@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .common import (
-    KIT, FactoryError, cv, factory_home, fdir, git, has, is_on, log_run, main_root, now, parse_usage, read_conf,
+    KIT, FactoryError, cv, factory_home, fdir, git, has, is_on, log_run, main_root, now, parse_usage, read_conf, read_json,
     read_jsonl, run, run_dir, say, stamp, tail, telemetry_dir, write_json,
 )
 from . import work
@@ -284,12 +284,135 @@ def cmd_stats(args):
     print(stats_text(records, scope))
 
 
+# ---------------------------------------------------------------- trust gate
+
+SUCCESS = ("merged", "pr-open", "ready")
+
+
+def _float(conf, key):
+    try:
+        return float(cv(conf, key))
+    except ValueError:
+        raise FactoryError(f"{key} must be a number, not '{cv(conf, key)}'")
+
+
+def trust_check(root, conf):
+    """Has the factory earned automerge in this project? Returns (ok, explanation).
+
+    Looks at the last trust_window deliveries: enough of them, enough first-pass successes, and, when there
+    are scores for them, enough passing grades. "Don't automate a bad loop": until then, PRs stay open for you.
+    """
+    window = int(_float(conf, "trust_window"))
+    minimum = int(_float(conf, "trust_min_deliveries"))
+    records = read_jsonl(fdir(root) / "runs.jsonl")
+    deliveries = [r for r in records if r.get("kind") == "feature" and r.get("status") not in ("plan-review",)][-window:]
+    if len(deliveries) < minimum:
+        return False, f"only {len(deliveries)} of {minimum} deliveries needed to judge trust"
+    first = [d for d in deliveries if d.get("status") in SUCCESS and d.get("attempts", 0) <= 1 and d.get("review_cycles", 0) <= 1]
+    rate = len(first) / len(deliveries)
+    need = _float(conf, "trust_first_pass")
+    parts = [f"first pass {rate:.0%} (need {need:.0%}) over the last {len(deliveries)} deliveries"]
+    ok = rate >= need
+    since = deliveries[0].get("epoch", 0)
+    names = {d.get("feature") for d in deliveries}
+    scores = [r for r in records if r.get("kind") == "score" and r.get("score") is not None
+              and r.get("feature") in names and r.get("epoch", 0) >= since]
+    if scores:
+        passed = sum(1 for r in scores if r.get("passed")) / len(scores)
+        need_scores = _float(conf, "trust_scorer_pass")
+        parts.append(f"scorer pass {passed:.0%} (need {need_scores:.0%})")
+        ok = ok and passed >= need_scores
+    return ok, ", ".join(parts)
+
+
+def cmd_trust(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    ok, why = trust_check(root, conf)
+    state = "on" if is_on(conf, "trust_gate") else "off (automerge does not depend on it)"
+    print(f"trust gate: {state}")
+    print(f"{'TRUSTED' if ok else 'NOT YET'}: {why}")
+    if is_on(conf, "trust_gate") and not ok:
+        print("Until then, factory ship opens PRs into the integration branch but does not merge them.")
+
+
+# ---------------------------------------------------------------- prose budget
+
+SKIP_DIRS = {".git", "node_modules", "dist", "build", ".factory", ".angular", "bin", "obj", ".venv", "vendor"}
+PROSE_FILES = ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", "GEMINI.md")
+
+
+def _tokens(text):
+    return max(1, len(text) // 4) if text.strip() else 0
+
+
+def _skill_description(text):
+    match = re.match(r"^---\s*\n(.*?)\n---", text, re.S)
+    if not match:
+        return text[:300]
+    found = re.search(r"^description:\s*(.+?)(?=^\w[\w-]*:|\Z)", match.group(1), re.M | re.S)
+    name = re.search(r"^name:\s*(.+)$", match.group(1), re.M)
+    return ((name.group(1) if name else "") + " " + (found.group(1) if found else "")).strip()
+
+
+def prose_report(root):
+    """Approximate tokens of the instructions every agent conversation pays for, and where they come from."""
+    root = Path(root)
+    rows = []
+    for rel in PROSE_FILES:
+        path = root / rel
+        if path.exists():
+            text = path.read_text(errors="replace")
+            if rel == "CLAUDE.md" and text.strip() == "@AGENTS.md":
+                continue
+            rows.append((rel, _tokens(text), "always loaded"))
+    skills = []
+    for path in root.rglob("SKILL.md"):
+        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
+            continue
+        text = path.read_text(errors="replace")
+        skills.append((str(path.relative_to(root)), _tokens(_skill_description(text)), _tokens(text)))
+    for rel, desc, body in sorted(skills):
+        rows.append((rel, desc, f"description always loaded, {body} when used"))
+    return rows, sum(r[1] for r in rows)
+
+
+def cmd_prose(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    rows, total = prose_report(root)
+    budget = int(_float(conf, "prose_budget"))
+    for rel, tokens, note in rows:
+        print(f"{tokens:>7}  {rel}  ({note})")
+    print(f"{total:>7}  total, approximate tokens every conversation starts with (budget {budget})")
+    if total > budget:
+        print("Over budget. Move rules down the pyramid: a lint rule, a type, a test, a script or a CI check costs no tokens.")
+
+
 # ---------------------------------------------------------------- self-improvement
+
+PYRAMID = """## Where a fix belongs (cheapest first)
+
+Classify every change you make by layer, and use the highest layer that can enforce it:
+
+1. Codebase and API design: remove the foot-gun itself (a safer API, a generator, a template, a script).
+2. Types and static analysis: a type, a lint rule, a compiler setting.
+3. Tests and runtime verification: a test, a fixture, a property-based test, a verify command.
+4. Gates and CI: a check the factory or CI runs on every change.
+5. Prose: AGENTS.md rules, core rules, skills, prompts. Every conversation pays for these in tokens, and agents can
+   ignore them. Add prose only when layers 1 to 4 cannot express the fix, and say why in the log.
+6. Human review: the most expensive layer. Never the fix.
+
+Deleting prose that a check now enforces, or that the evidence shows is useless, is a good change.
+In the log, state the layer of each change and the net change in prose tokens (approximate: characters / 4).
+"""
 
 IMPROVE_PROMPT = """You are the self-improvement agent of a personal software factory. You are working, unattended,
 in a git worktree of the factory kit itself (the repository that defines the factory for every project).
 
 Below are deliveries that scorers graded as failing, with each scorer's reason, plus aggregate statistics.
+
+{pyramid}
 
 ## Your job
 
@@ -298,7 +421,7 @@ Below are deliveries that scorers graded as failing, with each scorer's reason, 
    - template/core.md (the rules every agent reads), prompts/, scorers/, runners.conf,
    - template files (git hooks, .factory/gates.py, CI workflow, .claude/settings.json),
    - lib/factorylib (the factory CLI: stages, prompts, checks).
-   Prefer a hard constraint (a check, a hook, a gate, a prompt contract) over more prose rules.
+   Follow the layer order above.
 3. Remove rules or steps that the evidence shows are no longer needed. Less instruction is a valid fix.
 4. Causes that belong to one project (a missing setup command, a missing skill, flaky tests in one repo) do not
    go into the kit. List them as recommendations, per project.
@@ -322,7 +445,8 @@ def _iso_cutoff(days):
 def collect_failures(records, last_ts, days):
     cutoff = _iso_cutoff(days)
     return [r for r in records if r.get("kind") == "score" and r.get("passed") is False
-            and r.get("self_improvement", True) and r.get("ts", "") > last_ts and r.get("ts", "") >= cutoff]
+            and r.get("self_improvement", True) and r.get("ts", "") > last_ts and r.get("ts", "") >= cutoff
+            and not str(r.get("feature", "")).startswith("factory-improve-")]
 
 
 def improve_input(failures, records, days):
@@ -338,7 +462,60 @@ def improve_input(failures, records, days):
     return "\n".join(lines) + "\n"
 
 
+PROJECT_IMPROVE_TASK = """Self-improvement of this project's factory setup. Do not build product features.
+
+Scorers graded the deliveries below as failing. Find patterns supported by at least 3 runs and fix their causes in
+this repository, so future agents do better without more instructions:
+
+- a missing or wrong command in factory.project.conf (setup, gates, test_red_cmd, verify),
+- a missing script, generator, test helper, fixture or lint rule that would have prevented the waste,
+- a confusing API or folder layout that agents keep misusing,
+- the Feature Map (docs/feature-map.md) when agents could not find their way,
+- the "## Project notes" section of AGENTS.md, only when nothing mechanical can do the job.
+
+Do not edit the managed blocks of AGENTS.md (between factory markers): those come from the kit.
+Do not overfit: if no pattern is supported by at least 3 runs, change nothing except the log.
+Append a dated section to docs/factory-improvements.md: patterns, evidence (feature names), each change with its
+layer, what you removed, and patterns you left alone. Ignore causes that belong to the factory kit itself; list
+them there as notes for the kit.
+
+{pyramid}
+{evidence}"""
+
+
+def cmd_improve_project(args):
+    root = main_root(args.project)
+    conf = read_conf(root)
+    records = read_jsonl(fdir(root) / "runs.jsonl")
+    state_path = fdir(root) / "improve-state.json"
+    last_ts = (read_json(state_path) or {}).get("last_ts", "")
+    failures = collect_failures(records, last_ts, args.days)
+    print(f"improve: {len(failures)} failing scored run(s) in {root.name} since the last improvement (window {args.days} days).")
+    if len(failures) < args.min_failures:
+        print(f"improve: fewer than {args.min_failures}, nothing to do. Not enough evidence to change the project.")
+        return
+    evidence = improve_input(failures, records, args.days).replace("all projects", root.name)
+    task = PROJECT_IMPROVE_TASK.replace("{pyramid}", PYRAMID).replace("{evidence}", evidence)
+    label = stamp()
+    name = f"factory-improve-{label[:8]}-{label[9:13]}"
+    if args.dry_run:
+        path = run_dir(root, name)
+        (path / "improve-task.md").write_text(task)
+        print(f"improve: task written to {path / 'improve-task.md'}")
+        return
+    outcome = work.deliver(root, conf, name, task, merge=False, runner=args.runner,
+                           model=args.model, quiet=args.quiet, title=f"chore(factory): improve {root.name} setup")
+    log_run(root, {"kind": "improve", "feature": name, "failures": len(failures), "status": outcome["status"]})
+    if outcome["status"] in ("pr-open", "ready", "needs-human"):
+        write_json(state_path, {"last_ts": max(f["ts"] for f in failures)})
+        print("improve: the PR is never merged by the factory. Review it and merge it yourself.")
+    work.report(outcome)
+
+
 def cmd_improve(args):
+    if args.project is not None:
+        return cmd_improve_project(args)
+    args.runner = args.runner or "claude"
     tele = telemetry_dir()
     records = read_jsonl(tele / "runs.jsonl")
     state_path = tele / "improve-state.json"
@@ -352,7 +529,7 @@ def cmd_improve(args):
     folder.mkdir(exist_ok=True)
     label = stamp()
     prompt_file = folder / f"{label}-prompt.md"
-    prompt_file.write_text(IMPROVE_PROMPT + "\n" + improve_input(failures, records, args.days))
+    prompt_file.write_text(IMPROVE_PROMPT.replace("{pyramid}", PYRAMID) + "\n" + improve_input(failures, records, args.days))
     print(f"improve: prompt written to {prompt_file}")
     if args.dry_run:
         return

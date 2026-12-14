@@ -54,13 +54,14 @@ class Env:
             "name": "demo", "integration_branch": "dev",
             "test": 'grep -q good "$(basename "$PWD")".txt || test "$(basename "$PWD")" = proj',
             "gates": "test", "runner_implement": "fake", "runner_review": "fake-review", "max_attempts": "3",
-            "ci_wait": "on", "runner_score": "fake-score",
+            "ci_wait": "on", "runner_score": "fake-score", "trust_gate": "off",
         }
         conf.update(conf_overrides or {})
         self.set_conf(conf)
         (self.project / ".factory" / "runners.conf").write_text(
             f"fake = sh {FAKES}/fake_impl.sh {{prompt_file}}\nfake-review = sh {FAKES}/fake_review.sh {{prompt_file}}\n"
-            f"fake-score = sh {FAKES}/fake_score.sh {{prompt_file}}\n")
+            f"fake-score = sh {FAKES}/fake_score.sh {{prompt_file}}\n"
+            f"fake-verify = sh {FAKES}/fake_verify.sh {{prompt_file}}\n")
         self.factory("render", str(self.project))
         self.git("add", "-A", cwd=self.project)
         self.git("commit", "-q", "-m", "chore: add factory", cwd=self.project)
@@ -383,6 +384,63 @@ e.set_conf({"board": "off"})
 e.factory("go", "yankee", "--prompt", "add yankee", "--quiet")
 prompts = sorted((e.project / ".factory" / "runs" / "yankee").glob("*-implement.prompt.md"))
 check("board = off leaves prompts without the board", prompts and "Board notes" not in prompts[0].read_text())
+e.cleanup()
+
+scenario("W. trust gate: PRs stay open until the factory has earned automerge")
+e = Env("w", {"trust_gate": "on", "trust_min_deliveries": "2", "trust_window": "3"})
+r = e.factory("go", "w1", "--prompt", "x", "--quiet")
+check("first delivery opens a PR but does not merge", r.returncode == 0 and e.feature_state("w1")["status"] == "pr-open"
+      and "trust gate" in e.feature_state("w1")["note"] and not merges(e), r.stdout + r.stderr)
+r = e.factory("trust")
+check("factory trust says not yet", "NOT YET" in r.stdout, r.stdout)
+e.factory("go", "w2", "--prompt", "x", "--quiet")
+r = e.factory("trust")
+check("two first-pass deliveries earn trust", "TRUSTED" in r.stdout, r.stdout)
+r = e.factory("go", "w3", "--prompt", "x", "--quiet")
+check("then the factory merges on its own", e.feature_state("w3")["status"] == "merged" and "w3.txt" in e.remote_files("dev"), r.stdout + r.stderr)
+e.cleanup()
+
+scenario("X. verify command: a runtime failure goes back to the implementer")
+e = Env("x", {"verify": '! grep -q bug "$(basename "$PWD")".txt'}, {"FAKE_FIRST_CONTENT": "good bug"})
+r = e.factory("go", "xenon", "--prompt", "x", "--quiet")
+verifies = [x for x in e.runs() if x["kind"] == "verify"]
+check("first verify failed, second passed, merged", [x["rc"] == 0 for x in verifies] == [False, True]
+      and e.feature_state("xenon")["status"] == "merged", r.stdout + r.stderr + str(verifies))
+body = json.loads((e.gh_dir / "prs.json").read_text())[0]["body"]
+check("PR body reports the verification", "Runtime verification: passed" in body, body[-900:])
+e.cleanup()
+
+scenario("Y. verify agent: uses the app, its FAIL is feedback, its leftovers are cleaned")
+e = Env("y", {"verify_agent": "on", "runner_verify": "fake-verify", "verify_start": "npm start"}, {"FAKE_FIRST_CONTENT": "good bug"})
+r = e.factory("go", "yoyo", "--prompt", "x", "--quiet")
+verdicts = [x.get("verdict") for x in e.runs() if x["kind"] == "verify"]
+check("agent verdicts FAIL then PASS, merged", verdicts == ["FAIL", "PASS"] and e.feature_state("yoyo")["status"] == "merged", r.stdout + r.stderr + str(verdicts))
+check("verifier leftovers did not reach dev", "stray-from-verifier.tmp" not in e.remote_files("dev"))
+e.cleanup()
+
+scenario("Z. prose budget: factory prose and factory check measure the instructions")
+e = Env("z", {"prose_budget": "50"})
+skill = e.project / ".claude" / "skills" / "angular-forms" / "SKILL.md"
+skill.parent.mkdir(parents=True)
+skill.write_text("---\nname: angular-forms\ndescription: How to build reactive forms in this repo.\n---\n" + "Long body. " * 200)
+r = e.factory("prose")
+check("factory prose lists AGENTS.md and the skill", "AGENTS.md" in r.stdout and "angular-forms" in r.stdout and "Over budget" in r.stdout, r.stdout + r.stderr)
+r = e.factory("check")
+check("factory check warns over budget", "tokens per conversation (budget 50)" in r.stdout and "factory prose" in r.stdout, r.stdout[-1500:])
+e.cleanup()
+
+scenario("AA. improve --project: a PR into dev for the project's own setup, never merged")
+e = Env("aa", extra_env={"FAKE_EFF": "highly_inefficient"})
+for name in ("aa1", "aa2"):
+    e.factory("go", name, "--prompt", "x", "--quiet")
+r = e.factory("improve", "--project", "--min-failures", "3")
+check("below the threshold it does nothing", "nothing to do" in r.stdout, r.stdout + r.stderr)
+before = len(merges(e))
+r = e.factory("improve", "--project", "--min-failures", "2", "--quiet")
+check("opens a PR into dev and does not merge", "pr-open" in r.stdout and len(merges(e)) == before
+      and any(c.startswith("pr create --base dev --head feat/factory-improve-") for c in e.gh_calls()), r.stdout + r.stderr)
+r = e.factory("improve", "--project", "--min-failures", "1", "--dry-run")
+check("processed failures are not reused", "0 failing" in r.stdout, r.stdout)
 e.cleanup()
 
 print(f"\n{len(passed)} passed, {len(failed)} failed")

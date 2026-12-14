@@ -9,7 +9,7 @@ EPILOG = """\
 Set up a project:   init, onboard, render, check, hooks, sync, sync-all, protect
 Automated work:     feature, run, gates, review, ship, go, approve
 Queue and autopilot: queue add|list|pull|run|clear, autopilot, status, board
-Measure and improve: stats, score, improve
+Measure and improve: stats, score, trust, prose, improve
 Housekeeping:       runners, abort, prune
 Merging the integration branch into the main branch is never automated.
 """
@@ -173,10 +173,12 @@ def build_parser():
     project(p)
     p.set_defaults(fn=measure.cmd_score)
 
-    p = sub.add_parser("improve", help="self-improvement: turn failing scores into a PR on the factory kit (never merges)")
+    p = sub.add_parser("improve", help="self-improvement: failing scores become a PR on the kit, or on a project with --project (never merges)")
+    p.add_argument("--project", nargs="?", const=".", default=None,
+                   help="improve this project's setup instead of the kit: a PR into its integration branch")
     p.add_argument("--min-failures", type=int, default=10)
     p.add_argument("--days", type=int, default=14, help="only failures from the last N days")
-    p.add_argument("--runner", default="claude")
+    p.add_argument("--runner", default=None, help="kit mode default: claude. Project mode default: runner_implement")
     p.add_argument("--model")
     p.add_argument("--kit", help="path to the factory kit clone (default: this kit)")
     p.add_argument("--base", default="main", help="kit branch the PR targets")
@@ -186,6 +188,14 @@ def build_parser():
     p.add_argument("--dry-run", action="store_true", help="only write the prompt with the evidence")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=measure.cmd_improve)
+
+    p = sub.add_parser("trust", help="has the factory earned automerge in this project? (trust gate)")
+    project(p)
+    p.set_defaults(fn=measure.cmd_trust)
+
+    p = sub.add_parser("prose", help="approximate tokens of AGENTS.md, CLAUDE.md and skill descriptions every conversation pays for")
+    project(p)
+    p.set_defaults(fn=measure.cmd_prose)
 
     p = sub.add_parser("version")
     p.set_defaults(fn=lambda a: print(VERSION))

@@ -14,6 +14,7 @@ factory go <feature> --prompt "..."
      its prompt includes the shared board: other features in progress, overlaps, their notes
   -> gates run (typecheck, lint, test, arch_check)    deterministic, no LLM
   -> red check: new tests run against dev's code      they must FAIL there (test_red)
+  -> runtime verification                              verify command and/or verifier agent (verify, verify_agent)
      fail? the output goes back to the implementer, up to max_attempts and the feature budget
   -> sync with dev (rebase), gates again
   -> RDD assessment (Gentle AI)                       risk: high / not high / unknown
@@ -21,6 +22,7 @@ factory go <feature> --prompt "..."
      FAIL? the review goes back to the implementer, up to max_review_cycles
   -> push branch, open PR into dev                    (gh)
   -> wait for CI checks                               (ci_wait)
+  -> trust gate: has this project earned automerge?   (trust_gate) no: the PR stays open for you
   -> merge into dev, delete branch and worktree       (automerge = dev)
   -> delivery record + scorers grade the run          (scoring), feeds factory improve
 ```
@@ -45,7 +47,8 @@ If anything fails, it stops where it is and tells you the state with `factory st
 | `factory status` | Features and queue |
 | `factory board` | Features in progress, files that overlap between them, and the notes their agents shared |
 | `factory stats [--all] [--days N]` | Runner, delivery and scorer statistics (see `07-measurement.md`) |
-| `factory score NAME` / `factory improve` | Grade a delivery now / self-improvement PR on the kit |
+| `factory score NAME` / `factory improve [--project]` | Grade a delivery now / self-improvement PR on the kit or on the project |
+| `factory trust` / `factory prose` | Trust gate status / tokens your instructions cost per conversation |
 | `factory abort NAME` / `prune` | Remove a feature / remove merged ones |
 | `factory runners` | Show runner commands and which tools are installed |
 | `factory hooks` | Install the git hooks |
@@ -124,4 +127,4 @@ model_review_high = claude-opus-5-5
 
 ## Testing the kit itself
 
-`python3 tests/smoke_test.py` runs 84 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.
+`python3 tests/smoke_test.py` runs 97 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.
