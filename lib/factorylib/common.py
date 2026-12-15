@@ -77,6 +77,22 @@ DEFAULTS = {
     "max_feature_cost": "0",
     "daily_minutes": "0",
     "daily_cost": "0",
+    # sealed acceptance checks: auto (when the task has criteria) | on | off
+    "acceptance": "auto",
+    "acceptance_cmd": "",
+    "runner_acceptance": "",
+    "model_acceptance": "",
+    "acceptance_regression": "on",
+    "acceptance_regression_max": "20",
+    # lessons from rejections, shown to later implement calls
+    "lessons_max": "12",
+    "lessons_days": "14",
+    # more automation
+    "conflict_retries": "2",
+    "ci_fix": "on",
+    "review_comment": "on",
+    "plan_approval": "human",
+    "risky_paths": "",
 }
 
 _log_lock = threading.Lock()

@@ -50,6 +50,26 @@ BACKLOG
   echo "RESULT: DONE"
   exit 0
 fi
+if grep -q "You are the acceptance author" "$1"; then
+  feat=$(grep -o 'folder named acceptance-[a-z0-9-]*' "$1" | head -1 | sed 's/.*acceptance-//')
+  [ -n "$FAKE_ACC_BLOCK" ] && { echo "RESULT: BLOCKED nothing to test"; exit 0; }
+  mkdir -p "tests/acceptance-$feat"
+  if [ "$FAKE_ACC" = vacuous ]; then
+    echo "true" > "tests/acceptance-$feat/check.sh"
+  else
+    printf 'grep -qx accepted %s.txt || { echo "SYMPTOM: %s.txt should contain a line accepted"; exit 1; }\n' "$feat" "$feat" > "tests/acceptance-$feat/check.sh"
+  fi
+  printf '# Contract\n\n%s.txt holds one line per state; the line accepted marks acceptance.\n' "$feat" > FACTORY_CONTRACT.md
+  echo "RESULT: DONE"
+  exit 0
+fi
+if grep -q "conflict markers in" "$1"; then
+  for f in $(git diff --name-only --diff-filter=U); do sed -i '/^<<<<<<<\|^=======\|^>>>>>>>/d' "$f"; git add "$f"; done
+  git commit -q --no-edit
+  echo "LESSON: this should never be recorded for a conflict"
+  echo "RESULT: DONE"
+  exit 0
+fi
 if grep -q "self-improvement agent" "$1"; then
   mkdir -p docs
   echo "## $(date +%F) improvement" >> docs/improvement-log.md
@@ -61,6 +81,12 @@ if grep -q "Feedback from the previous attempt" "$1"; then
   echo good > "$name.txt"
 else
   echo "${FAKE_FIRST_CONTENT:-good}" > "$name.txt"
+fi
+if grep -q "Interface contract (fixed)" "$1" && [ "$FAKE_ACC_LAZY" != 1 ] || grep -q "Sealed acceptance checks failed" "$1"; then
+  if ! grep -q "Sealed acceptance checks failed" "$1" && [ -n "$FAKE_ACC_FIRST_MISS" ]; then :; else echo accepted >> "$name.txt"; fi
+fi
+if [ -n "$FAKE_BREAK" ]; then
+  if grep -q "breaks features that were already delivered" "$1"; then printf 'good\naccepted\n' > "$FAKE_BREAK.txt"; else echo bad > "$FAKE_BREAK.txt"; fi
 fi
 if [ -n "$FAKE_TESTS" ]; then
   mkdir -p tests
@@ -77,4 +103,5 @@ git commit -q -m "feat: add $name"
 echo "implemented $name"
 echo "FACTORY_USAGE: cost=${FAKE_COST:-0.05} tokens=1000"
 if [ -n "$FAKE_NOTE" ]; then printf '## Board notes\n\n- %s from %s\n\n' "$FAKE_NOTE" "$name"; fi
+if grep -q "Feedback from the previous attempt" "$1"; then echo "LESSON: verify the behavior against every acceptance criterion before finishing"; fi
 echo "RESULT: DONE"

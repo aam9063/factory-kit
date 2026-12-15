@@ -33,6 +33,10 @@ elif args[:2] == ["pr", "view"]:
 elif args[:2] == ["pr", "checks"]:
     if os.environ.get("FAKE_GH_CI") == "fail":
         print("some checks failed"); sys.exit(1)
+    if os.environ.get("FAKE_GH_CI") == "fail_once":
+        flag = state_dir / "ci_failed_once"
+        if not flag.exists():
+            flag.write_text("1"); print("some checks failed"); sys.exit(1)
     print("all checks passed")
 elif args[:2] == ["pr", "merge"]:
     pr = next(p for p in prs if p["url"] == args[2])
@@ -45,6 +49,12 @@ elif args[:2] == ["pr", "merge"]:
         if subprocess.run(["git", "push", "-q", "origin", pr["base"]], cwd=work, capture_output=True).returncode == 0:
             break
     pr["state"] = "merged"; save()
+elif args[:2] == ["pr", "comment"]:
+    (state_dir / "comments.log").open("a").write(Path(opt("--body-file")).read_text() + "\n---\n")
+elif args[:2] == ["run", "list"]:
+    print(json.dumps([{"databaseId": 7, "conclusion": "failure"}]))
+elif args[:2] == ["run", "view"]:
+    print("unit tests: expected 3 rows, got 2")
 elif args[:2] == ["issue", "list"]:
     f = state_dir / "issues.json"
     print(f.read_text() if f.exists() else "[]")

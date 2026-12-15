@@ -8,8 +8,9 @@ feature, on any runtime (Claude Code, Codex, OpenCode, Pi). This kit adds everyt
 
 - **Rules and setup:** verification principles (based on Lauren Tan's agent workflow), hard constraints, a Feature
   Map, and one command to install all of it into any project and keep it up to date.
-- **Automation:** headless agents in isolated git worktrees, deterministic gates, runtime verification, a reviewer
-  from a different model, RDD risk checks, pull requests and merges into `dev`.
+- **Automation:** headless agents in isolated git worktrees, deterministic gates, sealed acceptance checks the
+  implementer never sees, runtime verification, a reviewer from a different model, RDD risk checks, pull requests,
+  automatic fixes for CI failures and merge conflicts, and merges into `dev`.
 - **Coordination:** a shared board, so features running in parallel see what the others change and learn.
 - **Measurement and trust:** budgets, scorers that grade every delivery, statistics, and a trust gate: the factory
   only merges on its own once the numbers say it deserves to.
@@ -21,6 +22,8 @@ feature, on any runtime (Claude Code, Codex, OpenCode, Pi). This kit adds everyt
 
 - [The big picture](#the-big-picture)
 - [How a feature is delivered](#how-a-feature-is-delivered)
+- [Sealed acceptance checks](#sealed-acceptance-checks)
+- [What is automated and what waits for you](#what-is-automated-and-what-waits-for-you)
 - [Branches and what is never automated](#branches-and-what-is-never-automated)
 - [Who does what: agents, models and tools](#who-does-what-agents-models-and-tools)
 - [From a brief to done: backlog and board](#from-a-brief-to-done-backlog-and-board)
@@ -72,28 +75,36 @@ flowchart TD
     WT --> BUD{"Budget left?<br/>minutes, cost, daily"}
     BUD -- no --> OB(["over-budget: stops, exit 2"])
     BUD -- yes --> PLANQ{"plan = auto / always?"}
-    PLANQ -- off --> IMPL
+    PLANQ -- off --> ACC
     PLANQ -- yes --> PLAN["Planner writes odd/tasks/add-login.md<br/>specs + vertical slices"]
     PLAN --> SIZE{"Small and low risk?"}
-    SIZE -- no --> PR1(["plan-review: waits for you<br/>factory approve add-login --run"])
-    SIZE -- yes --> IMPL
-    PR1 -. approved .-> IMPL
-    IMPL["Implementer runs headless<br/>prompt includes the shared board"] --> GATES["Gates: typecheck, lint, test, arch_check"]
+    SIZE -- yes --> ACC
+    SIZE -- "no, low risk,<br/>plan_approval = agent" --> PREV["Plan reviewer agent"]
+    PREV -- PASS --> ACC
+    PREV -- "FAIL / NEEDS_HUMAN" --> PR1
+    SIZE -- "high risk" --> PR1(["plan-review: waits for you<br/>factory approve add-login --run"])
+    PR1 -. approved .-> ACC
+    ACC["Acceptance author (another model) writes<br/>sealed tests in ~/.factory + an interface contract"] --> IMPL
+    IMPL["Implementer runs headless<br/>task + plan + contract + board + lessons"] --> GATES["Gates: typecheck, lint, test, arch_check"]
     GATES --> RED["Red check: new tests must FAIL on dev's code"]
-    RED --> VER["Runtime verification:<br/>verify command and/or verifier agent"]
+    RED --> SEAL["Sealed acceptance checks + suites of<br/>features already merged (regression)"]
+    SEAL --> VER["Runtime verification:<br/>verify command and/or verifier agent"]
     VER --> PASS{"All passed?"}
-    PASS -- "no, attempts left" --> FB["Failure output becomes feedback"] --> BUD
+    PASS -- "no, attempts left" --> FB["Failures become feedback<br/>(acceptance only as symptoms)<br/>the fix leaves a LESSON"] --> BUD
     PASS -- "no, out of attempts" --> FAIL(["failed: PR not opened"])
-    PASS -- yes --> REB["Rebase on dev, gates again"]
+    PASS -- yes --> REB["Sync with dev, gates again"]
+    REB -- conflict --> CONF["Factory merges dev in,<br/>implementer resolves the conflict<br/>(no cycle spent)"] --> IMPL
+    REB -- "gates fail" --> FB
     REB --> RDD["RDD risk assessment (Gentle AI)"]
     RDD --> REV["Reviewer, a different model: VERDICT"]
     REV -- "FAIL, cycles left" --> FB
-    REV -- "NEEDS_HUMAN or high risk" --> NH(["PR opened, needs-human"])
-    REV -- PASS --> PR["Push branch, open PR into dev"]
+    REV -- "NEEDS_HUMAN, high risk<br/>or risky paths" --> NH(["PR opened, needs-human"])
+    REV -- PASS --> PR["Push branch, open PR into dev,<br/>post the review as a comment"]
     PR --> CI["Wait for CI checks"]
+    CI -- "fail, cycles left" --> FB
     CI --> TRUST{"Trust gate:<br/>has this project earned automerge?"}
     TRUST -- no --> OPEN(["pr-open: you review and merge"])
-    TRUST -- yes --> MERGE(["merged into dev, worktree cleaned"])
+    TRUST -- yes --> MERGE(["merged into dev, worktree cleaned,<br/>acceptance suite joins the regression set"])
     MERGE --> SCORE["Delivery record + scorers grade the run"]
     OPEN --> SCORE
     NH --> SCORE
@@ -106,22 +117,93 @@ Step by step:
 2. **Budgets.** Agent minutes and cost per feature and per day. When they run out, the factory stops instead of
    burning your subscription.
 3. **Planning gate.** A planner writes the ODD feature document with specs and thin vertical slices. Small,
-   low-risk plans continue on their own; the rest wait for you, because reviewing 30 lines of plan is cheaper than
-   reviewing 1000 lines of code that went the wrong way.
-4. **Implementer.** Runs headless with your chosen runtime and model, follows the plan, commits per slice, and ends
-   with `RESULT: DONE`, `PARTIAL` or `BLOCKED`.
-5. **Gates.** Your project's own commands. Deterministic, no LLM, no tokens.
-6. **Red check.** The new tests are copied onto the old code and run there. If they pass on code without the
-   change, they prove nothing and go back to the implementer.
-7. **Runtime verification.** A command such as `npx playwright test`, and optionally an agent that starts the app
+   low-risk plans continue on their own. Larger low-risk plans can be approved by a reviewer agent
+   (`plan_approval = agent`). High-risk plans always wait for you, because reviewing 30 lines of plan is cheaper
+   than reviewing 1000 lines of code that went the wrong way.
+4. **Acceptance author.** A separate agent, ideally another model family, turns the task's acceptance criteria into
+   tests, stored outside the project. The implementer only receives the interface contract.
+   See [Sealed acceptance checks](#sealed-acceptance-checks).
+5. **Implementer.** Runs headless with your chosen runtime and model, follows the plan and the contract, reads the
+   recent lessons, commits per slice, and ends with `RESULT: DONE`, `PARTIAL` or `BLOCKED`.
+6. **Gates.** Your project's own commands. Deterministic, no LLM, no tokens.
+7. **Red check.** The implementer's new tests are copied onto the old code and run there. If they pass on code
+   without the change, they prove nothing and go back to the implementer.
+8. **Sealed acceptance and regression.** The hidden tests run once in the worktree and are removed. The suites of
+   features already merged run too. Failures go back only as symptoms.
+9. **Runtime verification.** A command such as `npx playwright test`, and optionally an agent that starts the app
    and uses it like a demanding user.
-8. **Fix loop.** Any failure becomes feedback for the next attempt, up to `max_attempts`.
-9. **Rebase, RDD, review.** Gentle AI assesses risk; a reviewer from a different model family judges the diff.
-   Review failures go back to the implementer, up to `max_review_cycles`.
-10. **PR, CI, trust gate, merge.** The PR body records every gate, the red check, verification, the plan, overlaps
-    and the review. The factory merges into `dev` only if CI passes and the trust gate is open.
-11. **Scoring.** Every delivery, merged or not, is recorded and graded. That data drives the trust gate and
+10. **Fix loop.** Any failure becomes feedback for the next attempt, up to `max_attempts`. After fixing, the
+    implementer writes one `LESSON:` line that later implement calls read.
+11. **Sync, RDD, review.** The branch is synced with `dev`. A conflict with work merged meanwhile goes back to the
+    implementer to resolve, without spending a review cycle (`conflict_retries`). Gentle AI assesses risk; a reviewer
+    from a different model family judges the diff. Review failures go back to the implementer, up to
+    `max_review_cycles`. Files matching `risky_paths` always wait for you.
+12. **PR, CI, trust gate, merge.** The PR body records every check, and the review is also posted as a PR comment.
+    A failing CI run goes back to the implementer with the failed log (`ci_fix`). The factory merges into `dev`
+    only if CI passes and the trust gate is open.
+13. **Scoring.** Every delivery, merged or not, is recorded and graded. That data drives the trust gate and
     self-improvement.
+
+## Sealed acceptance checks
+
+An implementer that writes its own tests is grading its own homework: the red check proves its tests are not
+empty, not that they test the right thing. Sealed acceptance checks close that gap.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant F as factory
+    participant A as Acceptance author<br/>(another model)
+    participant S as ~/.factory/acceptance<br/>(outside the project)
+    participant I as Implementer
+    participant W as Feature worktree
+    F->>A: task with its acceptance criteria, in a throwaway checkout of dev
+    A-->>F: tests in acceptance-NAME/ + FACTORY_CONTRACT.md
+    F->>F: run them on dev's code: they must FAIL (else discarded as vacuous)
+    F->>S: store the tests, keep the contract
+    F->>I: task + interface contract (never the tests)
+    I-->>W: commits
+    F->>W: copy the sealed tests in, run them once, remove them
+    alt failing
+        F->>I: symptoms only: "total() should be 36.0, got 40.0"
+    else passing
+        F->>F: continue to verification, review and PR
+    end
+    F->>S: after the merge, the suite joins the regression set
+```
+
+- **Interface contract.** The author also writes `FACTORY_CONTRACT.md`: module paths, function signatures, routes,
+  props and error types its tests rely on. The implementer gets it as a fixed contract, so failures mean wrong
+  behavior, not a different function name.
+- **Symptoms, not tests.** Every assertion message starts with `SYMPTOM:` and reads like a bug report. Only those
+  lines go back, so the implementer fixes the behavior instead of fitting the code to the test.
+- **Regression.** When a feature merges, its suite is kept. Later features run the suites of the last
+  `acceptance_regression_max` merged features too, so they cannot silently break delivered criteria.
+- **When it runs.** `acceptance = auto` (default) writes a suite only when the task has acceptance criteria, as
+  every story from `factory brief` does. `on` forces it, `off` disables it.
+- **When the suite is wrong.** If the checks still fail after every attempt, the feature stops with a note.
+  `factory acceptance show NAME` shows the files and the contract; `regen` writes a new suite and `drop` discards it.
+- **Limits.** Sealed means hidden from the agent, not a security boundary: the store is outside the project and
+  Claude Code is denied reading it, but tests run with your user. Use it on code you would run yourself.
+  Writing good acceptance tests is the real cost: the checks are only as good as the criteria in the task.
+
+## What is automated and what waits for you
+
+| Phase | Automated by | Waits for you when |
+|---|---|---|
+| Brief to backlog (epics, stories, criteria, dependencies) | planner agent (`factory brief`) | always: you approve the backlog (`factory backlog approve`) |
+| Queue and order by dependencies | orchestrator (`queue run`, `autopilot`) | a dependency is not merged yet |
+| Plan of a feature | planner agent | high risk, or `plan_approval = human` for medium and large plans |
+| Acceptance tests | acceptance author agent | the suite keeps failing after every attempt |
+| Implementation and fixes | implementer agent | `max_attempts` used up, or the agent reports `BLOCKED` |
+| Gates, red check, regression | factory, no LLM | never |
+| Runtime verification | verify command and/or verifier agent | never |
+| Merge conflicts with `dev` | factory + implementer | still conflicting after `conflict_retries` |
+| Code review | reviewer agent, posted on the PR | `NEEDS_HUMAN`, RDD high risk (`high_risk = stop`), `risky_paths` |
+| PR and CI | factory (`gh`), CI failures fixed by the implementer | still failing after `max_review_cycles` |
+| Merge into `dev` | factory | trust gate not met yet, or `automerge = off` |
+| Lessons and self-improvement | implementer lessons, scorers, `factory improve` | the improvement PR is never merged by the factory |
+| **Merge `dev` into `main`** | **never** | **always** |
 
 ## Branches and what is never automated
 
@@ -193,6 +275,8 @@ sequenceDiagram
 | Role | Config keys | Typical choice |
 |---|---|---|
 | Planner | `runner_implement`, `model_plan` | a strong model, it runs once per feature |
+| Plan reviewer | `runner_review`, `model_review` | only with `plan_approval = agent` |
+| Acceptance author | `runner_acceptance`, `model_acceptance` | a different model family than the implementer |
 | Implementer | `runner_implement`, `model_implement` | your main coding model |
 | Verifier | `runner_verify`, `model_verify` | read-only, can run the app |
 | Reviewer | `runner_review`, `model_review` | a different model family than the implementer |
@@ -348,7 +432,7 @@ flowchart TD
     L1 -- blocked --> X1(["refused"])
     L1 --> L2{"Git hooks<br/>pre-push: no push to main,<br/>commit-msg: Conventional Commits"}
     L2 -- blocked --> X2(["refused"])
-    L2 --> L3{"Factory checks<br/>gates, red check, verify,<br/>review, RDD, budgets"}
+    L2 --> L3{"Factory checks<br/>gates, red check, sealed acceptance,<br/>verify, review, RDD, risky paths, budgets"}
     L3 -- failed --> X3(["feedback or stop"])
     L3 --> L4{"Ship guard<br/>GitHub confirms base is dev,<br/>never main"}
     L4 -- wrong base --> X4(["not merged"])
@@ -410,6 +494,8 @@ factory queue pull                                    # GitHub issues labeled "f
 factory queue run --parallel 2
 factory autopilot --pull-issues --max-features 5      # unattended loop, bounded
 factory status                                        # features and queue
+factory acceptance list                               # sealed acceptance suites (show, regen, drop NAME)
+factory lessons                                       # lessons recorded after rejections
 ```
 
 ### Measure, trust and improve
@@ -446,7 +532,9 @@ factory-kit/
 ├── bin/factory               CLI entry point
 ├── lib/factorylib/           the CLI (Python standard library only)
 │   ├── scaffold.py           init, sync, check, hooks, protect, runners
-│   ├── work.py               worktrees, plan, implement, gates, red check, verify, review, ship, budgets
+│   ├── work.py               worktrees, plan, implement, gates, red check, verify, review, ship, conflicts, budgets
+│   ├── acceptance.py         sealed acceptance suites: author, store, run, symptoms, regression
+│   ├── lessons.py            lessons from rejections, shown to later implement calls
 │   ├── board.py              shared board between parallel features (files, overlaps, notes)
 │   ├── backlog.py            brief to backlog, approval, kanban board, GitHub issue sync
 │   ├── queue.py              queue with dependencies, GitHub issue intake, autopilot
@@ -468,7 +556,7 @@ factory-kit/
 ├── prompts/onboarding.md     prompt for an agent to fill in a project's config
 ├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
 ├── runtimes.yaml             which runtime and model you use for what
-├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (133 checks)
+├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (161 checks)
 ├── docs/                     step-by-step guides
 └── VERSION
 ```
@@ -486,4 +574,5 @@ factory-kit/
 | `docs/06-automation.md` | The automation: pipeline, commands, shared board, safety model, setup checklist |
 | `docs/07-measurement.md` | Planning gate, red check, budgets, scorers, stats, trust gate, prose budget, verification, improve, agent and Copilot usage |
 | `docs/08-backlog-and-board.md` | From a brief to done: backlog, orchestrator and kanban board |
+| `docs/09-acceptance-and-automation.md` | Sealed acceptance checks, regression, lessons, conflicts, CI fixes, risky paths, plan approval |
 | `docs/improvement-log.md` | What each self-improvement run changed and why |

@@ -7,7 +7,8 @@
       "Bash(git commit --no-verify:*)",
       "Bash(git reset --hard:*)",
       "Read(./.env)",
-      "Read(./.env.*)"
+      "Read(./.env.*)",
+      "Read(~/.factory/acceptance/**)"
     ]
   }
 }

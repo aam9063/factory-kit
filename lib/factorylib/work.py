@@ -9,9 +9,10 @@ import subprocess
 import threading
 import time
 from contextlib import nullcontext
+from fnmatch import fnmatch
 from pathlib import Path
 
-from . import board
+from . import acceptance, board, lessons
 from .common import (
     FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, parse_usage, read_conf,
     read_jsonl, run, run_dir, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
@@ -204,8 +205,10 @@ def allowed_tools(conf):
     return tools
 
 
-def disallowed_tools(conf):
+def disallowed_tools(conf, root=None):
     tools = list(BASE_DISALLOWED)
+    if root is not None:
+        tools += acceptance.deny_rules(root)
     for branch in {cv(conf, "main_branch"), cv(conf, "integration_branch")} - {""}:
         tools += [f"Bash(git checkout {branch}:*)", f"Bash(git switch {branch}:*)"]
     return tools
@@ -222,7 +225,7 @@ def build_command(root, conf, runner, model, prompt_file):
         "prompt_file": shlex.quote(str(prompt_file)),
         "model": shlex.quote(model) if model else "",
         "allowed_tools": shlex.quote(",".join(allowed_tools(conf))),
-        "disallowed_tools": shlex.quote(",".join(disallowed_tools(conf))),
+        "disallowed_tools": shlex.quote(",".join(disallowed_tools(conf, root))),
     }
     return re.sub(r"\{(\w+)\}", lambda m: mapping.get(m.group(1), m.group(0)), template)
 
@@ -270,7 +273,7 @@ def changed_files(worktree, bref):
     return git("diff", "--name-only", f"{bref}...HEAD", cwd=worktree).stdout.split()
 
 
-def compose_implement_prompt(conf, state, task, feedback, board_text=""):
+def compose_implement_prompt(conf, state, task, feedback, board_text="", extra=()):
     protected = ", ".join(sorted({cv(conf, "main_branch"), cv(conf, "integration_branch")} - {""}))
     parts = [
         f"""You are running inside the Software Factory, unattended, in an isolated git worktree.
@@ -295,10 +298,12 @@ Follow AGENTS.md and the ODD protocol.
 
 Follow the plan in odd/tasks/{state['name']}.md. Implement it slice by slice, one commit per slice, and record
 the evidence for each spec in its Log. If the plan turns out to be wrong, stop and explain why instead of improvising.""")
+    parts += [block for block in extra if block]
     if board_text:
         parts.append(board_text)
     if feedback:
-        parts.append("## Feedback from the previous attempt (fix this first)\n\n" + feedback)
+        ask = "" if state.get("feedback_source") == "conflict" else "\n\n" + lessons.ASK
+        parts.append("## Feedback from the previous attempt (fix this first)\n\n" + feedback + ask)
     return "\n\n".join(parts) + "\n"
 
 
@@ -314,12 +319,16 @@ def implement(root, conf, state, task, feedback="", runner=None, model=None, tim
     board_text, found = board.context(root, conf, state, changed_files(worktree, bref))
     if found:
         log_run(root, {"kind": "overlap", "feature": state["name"], "with": {k: len(v) for k, v in found.items()}})
-    prompt_file.write_text(compose_implement_prompt(conf, state, task, feedback, board_text))
+    acceptance.sweep(root, state["name"], worktree)
+    extra = (acceptance.contract_text(root, state["name"]), lessons.prompt_block(root, conf))
+    prompt_file.write_text(compose_implement_prompt(conf, state, task, feedback, board_text, extra))
     command = build_command(root, conf, runner, model, prompt_file)
     say(f"  [{state['name']}] implement with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-implement.log", timeout, quiet)
     text, cost, tokens = parse_usage(output)
     result = parse_result(text)
+    if feedback and state.get("feedback_source") != "conflict":
+        lessons.record(root, state["name"], text, state.get("feedback_source") or "retry")
     ahead = commits_ahead(worktree, bref)
     dirty = is_dirty(worktree)
     if board.enabled(conf):
@@ -600,7 +609,7 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
             state.update(status="blocked", note="implementer reported RESULT: BLOCKED. See the feature Log.")
             save_state(root, state["name"], state)
             return False
-        problems = []
+        problems, sources = [], []
         if outcome["dirty"]:
             problems.append("The worktree has uncommitted changes. Commit every work unit (Conventional Commits) and leave the tree clean.")
         if outcome["ahead"] == 0:
@@ -610,30 +619,48 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
         log_run(root, {"kind": "gates", "feature": state["name"], "ok": ok, "seconds": wait_seconds(start)})
         if not ok:
             problems.append("The gates failed:\n\n" + gates_failure_text(results))
+            sources.append("gates")
         elif not problems:
             red = red_check(root, conf, state, quiet)
             if red is not None:
                 state["red"] = {k: red[k] for k in ("ok", "status", "note", "files")}
                 log_run(root, {"kind": "red", "feature": state["name"], "ok": red["ok"], "status": red["status"], "files": len(red["files"])})
                 if not red["ok"]:
+                    sources.append("red-check")
                     problems.append(
                         "Test check failed: " + red["note"] + ".\n\nFiles: " + ", ".join(red["files"]) +
                         "\n\nWrite tests that fail without your change and pass with it. Do not keep tautological tests."
                         if red["status"] == "green-on-base" else
                         "Test check failed: " + red["note"] + ". Add tests that prove the change.")
         if not problems:
+            accepted = acceptance.check(root, conf, state, quiet)
+            if accepted is not None:
+                state["acceptance"] = {k: accepted[k] for k in ("ok", "own", "regression")}
+                if not accepted["ok"]:
+                    problems.append(acceptance.feedback(accepted))
+                    sources.append("acceptance")
+        if not problems:
             verified = verify_feature(root, conf, state, task, quiet)
             if verified is not None:
                 state["verify"] = {k: verified[k] for k in ("ok", "status", "note")}
                 if not verified["ok"]:
+                    sources.append("verify")
                     problems.append("Runtime verification failed: " + verified["note"] + ".\n\n" + verified.get("detail", ""))
         if not problems:
             state.update(status="implemented", gates=results, note=f"implemented in {attempt} attempt(s)")
             save_state(root, state["name"], state)
             return True
         feedback = f"Attempt {attempt} of {attempts} did not pass.\n\n" + "\n\n".join(problems)
+        state["feedback_source"] = ",".join(sources) or "commits"
         say(f"  [{state['name']}] attempt {attempt} did not pass, retrying" if attempt < attempts else f"  [{state['name']}] attempt {attempt} did not pass", quiet)
-    state.update(status="failed", note=f"gates or commits still failing after {attempts} attempts")
+    note = f"gates or commits still failing after {attempts} attempts"
+    if (state.get("acceptance") or {}).get("regression") == "fail" and (state.get("acceptance") or {}).get("own") != "fail":
+        note = (f"still breaks the sealed acceptance checks of delivered features after {attempts} attempts. "
+                f"See factory acceptance list, and the run logs in .factory/runs/{state['name']}")
+    elif (state.get("acceptance") or {}).get("ok") is False:
+        note = (f"sealed acceptance checks still failing after {attempts} attempts. If the suite is wrong, inspect it "
+                f"(factory acceptance show {state['name']}), then regen or drop it and run: factory go {state['name']}")
+    state.update(status="failed", note=note)
     save_state(root, state["name"], state)
     return False
 
@@ -753,6 +780,12 @@ def compose_pr(root, conf, state, results, review, risk, bref):
     red_line = "not checked (test_red = off)" if not red else f"{red['status']}: {red['note']}"
     verified = state.get("verify")
     verify_line = "not configured" if not verified else f"{verified['status']}: {verified['note']}"
+    acc = state.get("acceptance")
+    suite = acceptance.load_suite(root, state["name"]) or {}
+    acceptance_line = ("no sealed suite" + (f" ({suite.get('status')}: {suite.get('note')})" if suite.get("note") else "")
+                       if not acc else f"own suite {acc.get('own') or 'none'}, regression {acc.get('regression') or 'none'}")
+    risky = state.get("risky") or []
+    risky_line = "none" if not risky else ", ".join(risky[:10]) + " (waits for you)"
     found = board.overlaps(root, conf, state["name"], changed)
     overlap_line = "none" if not found else "; ".join(f"{k} ({', '.join(v[:5])})" for k, v in found.items())
     plan = state.get("plan")
@@ -774,6 +807,8 @@ Commits:
 
 - New tests against the base code: {red_line}
 - Runtime verification: {verify_line}
+- Sealed acceptance checks: {acceptance_line}
+- Risky paths touched: {risky_line}
 - Plan: {plan_line}
 - Overlaps with features in progress: {overlap_line}
 
@@ -822,6 +857,45 @@ def finish(root, state, status, message, **extra):
     return {"status": status, "message": message, "pr_url": state.get("pr_url"), **extra}
 
 
+def risky_files(conf, files):
+    """Changed files that match risky_paths (comma separated globs). A match always waits for a person."""
+    patterns = [p.strip() for p in cv(conf, "risky_paths").split(",") if p.strip()]
+    found = []
+    for path in files:
+        for pattern in patterns:
+            if fnmatch(path, pattern) or (pattern.startswith("**/") and fnmatch(path, pattern[3:])):
+                found.append(path)
+                break
+    return found
+
+
+def post_review_comment(root, state, url, review):
+    """Put the reviewer's report in the PR conversation, once per reviewed commit."""
+    if state.get("review_commented") == review.get("sha"):
+        return
+    body = (f"**Factory review: {review['verdict']}** (runner {review['runner']}, model {review['model'] or 'default'}, "
+            f"commit {str(review.get('sha', ''))[:8]})\n\n{(review.get('text') or state.get('review_text') or '').strip()[:60000]}")
+    path = run_dir(root, state["name"]) / f"{stamp()}-review-comment.md"
+    path.write_text(body)
+    if run(["gh", "pr", "comment", url, "--body-file", str(path)], cwd=root).returncode == 0:
+        state["review_commented"] = review.get("sha")
+        save_state(root, state["name"], state)
+
+
+def ci_failure_log(root, state, lines=150):
+    """The failed steps of the newest failed workflow run on the branch, for the implementer."""
+    res = run(["gh", "run", "list", "--branch", state["branch"], "--limit", "5", "--json", "databaseId,conclusion"], cwd=root)
+    try:
+        runs = json.loads(res.stdout or "[]") if res.returncode == 0 else []
+    except ValueError:
+        runs = []
+    failed = [r for r in runs if str(r.get("conclusion", "")).lower() in ("failure", "timed_out", "startup_failure")]
+    if not failed:
+        return ""
+    log = run(["gh", "run", "view", str(failed[0]["databaseId"]), "--log-failed"], cwd=root)
+    return tail(log.stdout + log.stderr, lines) if log.returncode == 0 else ""
+
+
 def ship_feature(root, conf, name, merge=True, quiet=False):
     state = require_state(root, name)
     worktree = Path(state["worktree"])
@@ -834,7 +908,11 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
     say(f"  [{state['name']}] sync with {base}", quiet)
     bref = base_ref(root, conf, base)
     if not is_ancestor(bref, "HEAD", worktree):
-        if git("rebase", bref, cwd=worktree).returncode != 0:
+        if state.get("sync") == "merge":  # the branch has a merge commit: rebasing would replay the conflicts
+            if git("merge", "--no-edit", bref, cwd=worktree).returncode != 0:
+                git("merge", "--abort", cwd=worktree)
+                return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Resolve them in {worktree} and run ship again.")
+        elif git("rebase", bref, cwd=worktree).returncode != 0:
             git("rebase", "--abort", cwd=worktree)
             return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Resolve them in {worktree} and run ship again.")
     if commits_ahead(worktree, bref) == 0:
@@ -868,6 +946,10 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
             needs_human = True
     if high and policy == "stop":
         needs_human = True
+    risky = risky_files(conf, changed_files(worktree, bref))
+    state["risky"] = risky
+    if risky:
+        needs_human = True
 
     if not has("gh"):
         return finish(root, state, "ready", "gates and review passed, but gh is not installed. Push the branch and open the PR yourself.")
@@ -893,8 +975,11 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
     state["pr_url"] = url
     save_state(root, state["name"], state)
 
+    if review is not None and is_on(conf, "review_comment"):
+        post_review_comment(root, state, url, review)
     if needs_human:
-        reason = "RDD flagged high risk" if high else "the reviewer asked for a human"
+        reason = ("RDD flagged high risk" if high else
+                  f"it touches risky paths ({', '.join(risky[:5])})" if risky else "the reviewer asked for a human")
         return finish(root, state, "needs-human", f"PR opened, not merged: {reason}.", pr_url=url)
 
     review_ok = (review is not None and review["verdict"] == "PASS") or (review is None and not is_on(conf, "review") and not high)
@@ -930,6 +1015,7 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
         return finish(root, state, "merge-failed", "gh pr merge failed: " + (merged.stderr.strip() or merged.stdout.strip()), pr_url=url)
     git("fetch", remote, integ, "--quiet", cwd=root)
     result = finish(root, state, "merged", f"merged into {integ}", pr_url=url)
+    acceptance.mark_merged(root, state["name"])
     cleanup_feature(root, conf, state, delete_remote=True)
     return result
 
@@ -971,15 +1057,27 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
             state["plan"] = {k: planned[k] for k in ("size", "risk", "doc")}
         plan = state["plan"]
         if mode == "always" or plan["size"] != "small" or plan["risk"] != "low":
-            return stop("plan-review", f"plan ready for review ({plan['size']}, {plan['risk']} risk): "
-                        f"{state['worktree']}/{plan['doc']}. Edit it if needed, then run: factory approve {state['name']} --run")
-        state["plan_approved"] = "auto (small, low risk)"
+            approved = None
+            if mode != "always" and plan["risk"] == "low" and cv(conf, "plan_approval") == "agent":
+                approved = review_plan(root, conf, state, task, quiet)
+            if not approved:
+                return stop("plan-review", f"plan ready for review ({plan['size']}, {plan['risk']} risk): "
+                            f"{state['worktree']}/{plan['doc']}. Edit it if needed, then run: factory approve {state['name']} --run")
+            state["plan_approved"] = approved
+        else:
+            state["plan_approved"] = "auto (small, low risk)"
         save_state(root, state["name"], state)
+
+    if not acceptance.load_suite(root, state["name"]):
+        state["status"] = "acceptance"
+        save_state(root, state["name"], state)
+        acceptance.prepare(root, conf, state, task, quiet)
 
     feedback = ""
     cycles = int(cv(conf, "max_review_cycles"))
-    outcome = None
-    for cycle in range(1, cycles + 1):
+    max_conflicts = int(cv(conf, "conflict_retries") or 0)
+    cycle, conflicts, outcome = 1, state.get("conflicts", 0), None
+    while True:
         state["review_cycles"] = cycle
         save_state(root, state["name"], state)
         if not build_feature(root, conf, state, task, feedback, runner, model, attempts, timeout, quiet):
@@ -989,12 +1087,102 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
             return stop("over-budget", over)
         outcome = ship_feature(root, conf, state["name"], merge=merge, quiet=quiet)
         state = load_state(root, state["name"]) or state
-        if outcome["status"] == "review-failed" and cycle < cycles:
-            say(f"  [{state['name']}] review asked for changes, cycle {cycle} of {cycles}", quiet)
+        status = outcome["status"]
+        if status == "blocked-conflict" and conflicts < max_conflicts:
+            # Someone else merged first. That is not the implementer's mistake: no review cycle is spent.
+            conflicts += 1
+            state["conflicts"] = conflicts
+            feedback = start_conflict_merge(root, conf, state)
+            if feedback:
+                state["feedback_source"] = "conflict"
+                save_state(root, state["name"], state)
+                say(f"  [{state['name']}] conflict with {state['base']}: the implementer resolves it ({conflicts} of {max_conflicts})", quiet)
+                continue
+            return outcome
+        if cycle >= cycles:
+            return outcome
+        if status == "review-failed":
             feedback = "A reviewer rejected the previous version. Fix every blocker and major finding:\n\n" + outcome["message"]
-            continue
-        return outcome
-    return outcome
+            state["feedback_source"] = "review"
+        elif status == "ci-failed" and is_on(conf, "ci_fix"):
+            log = ci_failure_log(root, state)
+            feedback = ("The pull request's CI failed. Reproduce the failure locally, fix the cause and keep every local "
+                        "gate green.\n\n" + outcome["message"] + (f"\n\nFailed CI steps (log tail):\n```\n{log}\n```" if log else ""))
+            state["feedback_source"] = "ci"
+        elif status == "gates-failed":
+            feedback = ("After syncing with the latest base branch, the gates fail. Fix the integration:\n\n" + outcome["message"])
+            state["feedback_source"] = "gates"
+        else:
+            return outcome
+        save_state(root, state["name"], state)
+        say(f"  [{state['name']}] {status}: back to the implementer, cycle {cycle} of {cycles}", quiet)
+        cycle += 1
+
+
+CONFLICT_NOTE = """Another change was merged into {base} while you worked, and it conflicts with your branch.
+The factory has started merging the latest {base} into your branch. The merge is in progress, with conflict markers in:
+
+{files}
+
+Resolve every conflict so that both changes keep working (theirs is already delivered and verified), remove every
+conflict marker, run the project checks, then finish the merge with: git add <files> and git commit --no-edit
+Do not abort the merge, do not rebase, do not discard the other change."""
+
+
+def start_conflict_merge(root, conf, state):
+    """Merge the latest base into the feature branch and leave the conflicts for the implementer. '' if not possible."""
+    worktree = Path(state["worktree"])
+    if not worktree.exists() or is_dirty(worktree):
+        return ""
+    bref = base_ref(root, conf, state["base"])
+    merged = git("merge", "--no-ff", "--no-edit", bref, cwd=worktree)
+    state["sync"] = "merge"
+    save_state(root, state["name"], state)
+    if merged.returncode == 0:  # it merged cleanly this time: nothing to resolve, gates run again
+        return f"The latest {state['base']} was merged into your branch. Make sure everything still works together."
+    files = git("diff", "--name-only", "--diff-filter=U", cwd=worktree).stdout.split()
+    if not files:
+        git("merge", "--abort", cwd=worktree)
+        return ""
+    log_run(root, {"kind": "conflict", "feature": state["name"], "files": len(files)})
+    return CONFLICT_NOTE.format(base=state["base"], files="\n".join(f"- {f}" for f in files))
+
+
+PLAN_REVIEW_PROMPT = """You are the plan reviewer in an automated software factory. Approve or reject the plan below.
+You cannot edit files. Do not try to.
+
+Approve only if all of these hold:
+1. Every requirement of the task maps to at least one spec, and every spec is observable and has a verification.
+2. Tasks are vertical slices in a sensible order, each small enough for one pull request.
+3. There are no open product questions, and nothing touches auth, permissions, payments, data migrations or deletion,
+   public API contracts, security or infrastructure.
+4. Nothing in the plan is outside the task.
+
+Report your findings briefly. Finish with exactly one last line: VERDICT: PASS, VERDICT: FAIL or VERDICT: NEEDS_HUMAN
+"""
+
+
+def review_plan(root, conf, state, task, quiet=False):
+    """An agent approves a low-risk plan instead of you (plan_approval = agent). Returns the approval label or None."""
+    worktree = Path(state["worktree"])
+    doc = worktree / state["plan"]["doc"]
+    if not doc.exists():
+        return None
+    folder = run_dir(root, state["name"])
+    label = stamp()
+    prompt_file = folder / f"{label}-plan-review.prompt.md"
+    prompt_file.write_text(PLAN_REVIEW_PROMPT + f"\n## Task\n\n{task.strip()[:8000]}\n\n## Plan\n\n{doc.read_text()[:30000]}\n")
+    runner, model = cv(conf, "runner_review"), cv(conf, "model_review")
+    say(f"  [{state['name']}] plan review with runner '{runner}'", quiet)
+    code, output, seconds, _ = run_logged(build_command(root, conf, runner, model, prompt_file), worktree,
+                                          folder / f"{label}-plan-review.md", int(cv(conf, "timeout")), True)
+    text, cost, tokens = parse_usage(output)
+    verdict = parse_verdict(text) if code == 0 else "NEEDS_HUMAN"
+    log_run(root, {"kind": "review", "feature": state["name"], "runner": runner, "model": model, "rc": code,
+                   "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens, "stage": "plan"})
+    state["plan_review"] = {"verdict": verdict, "text": text[-3000:]}
+    save_state(root, state["name"], state)
+    return f"agent ({runner})" if verdict == "PASS" else None
 
 
 def record_delivery(root, conf, name, outcome, start, quiet=False):
@@ -1189,6 +1377,7 @@ def refresh_prs(root):
             continue
         if pr_state == "MERGED":
             state.update(status="merged", note="PR merged by you")
+            acceptance.mark_merged(root, state["name"])
         elif pr_state == "CLOSED":
             state.update(status="abandoned", note="PR closed without merging")
         else:

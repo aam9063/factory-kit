@@ -55,6 +55,7 @@ class Env:
             "test": 'grep -q good "$(basename "$PWD")".txt || test "$(basename "$PWD")" = proj',
             "gates": "test", "runner_implement": "fake", "runner_review": "fake-review", "max_attempts": "3",
             "ci_wait": "on", "runner_score": "fake-score", "trust_gate": "off",
+            "acceptance_cmd": 'for f in {files}; do sh "$f" || exit 1; done',
         }
         conf.update(conf_overrides or {})
         self.set_conf(conf)
@@ -637,6 +638,96 @@ heads = [p["head"] for p in json.loads((e.gh_dir / "prs.json").read_text())]
 check("after your merge, login and reports start, profile keeps waiting", sorted(heads[1:]) == ["feat/login", "feat/reports"], r.stdout + str(heads))
 r = e.factory("board")
 check("board: 1 Done, 2 In review, 1 Blocked", "## Done (1)" in r.stdout and "## In review (2)" in r.stdout and "## Blocked (1)" in r.stdout, r.stdout)
+e.cleanup()
+
+TASK = "Add the feature.\n\nAcceptance criteria:\n- it is accepted\n"
+
+
+def acc_store(env):
+    root = env.tmp / "home" / ".factory" / "acceptance"
+    return next(root.iterdir()) if root.exists() and any(root.iterdir()) else None
+
+
+scenario("FF. sealed acceptance: authored first, hidden from the implementer, symptoms back, merged suite kept")
+e = Env("ff", extra_env={"FAKE_ACC_LAZY": "1"})
+r = e.factory("go", "foxa", "--prompt", TASK, "--quiet")
+check("go exits 0", r.returncode == 0, r.stdout + r.stderr)
+acc = [x for x in e.runs() if x["kind"] == "acceptance"]
+check("first acceptance run failed, second passed", [x["own"] for x in acc] == ["fail", "pass"], str(acc))
+runs_dir = e.project / ".factory" / "runs" / "foxa"
+prompts = sorted(runs_dir.glob("*-implement.prompt.md"))
+first, second = prompts[0].read_text(), prompts[-1].read_text()
+check("implementer got the contract, never the test", "Interface contract (fixed)" in first and "grep -qx" not in first + second
+      and "check.sh" not in first + second, first[-600:])
+check("feedback is a symptom", "foxa.txt should contain a line accepted" in second and "Sealed acceptance checks failed" in second, second[-800:])
+check("sealed files never reach the remote", not any("acceptance-" in f for f in e.remote_files("dev")), str(e.remote_files("dev")))
+store = acc_store(e)
+meta = json.loads((store / "foxa" / "meta.json").read_text())
+check("suite stored outside the project and marked merged", meta["status"] == "merged" and meta["base_rc"] != 0, str(meta))
+body = json.loads((e.gh_dir / "prs.json").read_text())[0]["body"]
+check("PR body reports the acceptance result", "Sealed acceptance checks: own suite pass" in body, body[:1500])
+check("implement call denies reading the sealed store", "acceptance" in (runs_dir.parent.parent / "runs.jsonl").read_text())
+lessons_rows = (e.project / ".factory" / "lessons.jsonl").read_text()
+check("the fix recorded a lesson", "acceptance criterion" in lessons_rows and '"source": "acceptance"' in lessons_rows, lessons_rows)
+r = e.factory("lessons")
+check("factory lessons lists it", "acceptance criterion" in r.stdout, r.stdout)
+r = e.factory("acceptance", "list")
+check("factory acceptance list shows the suite", "foxa" in r.stdout and "merged" in r.stdout, r.stdout + r.stderr)
+
+# regression: a later feature breaks foxa; the merged suite catches it and the implementer restores it
+r = e.factory("go", "foxb", "--prompt", "x", "--quiet", env={"FAKE_BREAK": "foxa", "FAKE_ACC_LAZY": "0"})
+check("regression run caught the break and the fix merged", r.returncode == 0, r.stdout + r.stderr)
+reg = [x for x in e.runs() if x["kind"] == "acceptance" and x["feature"] == "foxb"]
+check("regression failed once, then passed", [x["regression"] for x in reg] == ["fail", "pass"], str(reg))
+second = sorted((e.project / ".factory/runs/foxb").glob("*-implement.prompt.md"))[-1].read_text()
+check("later prompts carry the lessons block", "Lessons from rejections in this project" in second, second[-900:])
+e.cleanup()
+
+scenario("GG. vacuous suite (passes on the base code) is discarded; BLOCKED author means gates only")
+e = Env("gg", extra_env={"FAKE_ACC": "vacuous"})
+r = e.factory("go", "golfa", "--prompt", TASK, "--quiet")
+meta = json.loads((acc_store(e) / "golfa" / "meta.json").read_text())
+check("vacuous suite discarded, delivery continues", r.returncode == 0 and meta["status"] == "vacuous", r.stdout + str(meta))
+r = e.factory("go", "golfb", "--prompt", TASK, "--quiet", env={"FAKE_ACC_BLOCK": "1"})
+meta = json.loads((acc_store(e) / "golfb" / "meta.json").read_text())
+check("blocked author: no suite, still merged", r.returncode == 0 and meta["status"] == "blocked", r.stdout + str(meta))
+e.cleanup()
+
+scenario("HH. conflict with work merged meanwhile: the implementer resolves it, no review cycle spent")
+e = Env("hh", {"max_review_cycles": "1"}, {"FAKE_SHARED": "1"})
+e.factory("feature", "hotb")
+r = e.factory("go", "hota", "--prompt", "x", "--quiet")
+check("first feature merged", r.returncode == 0, r.stdout + r.stderr)
+r = e.factory("go", "hotb", "--prompt", "x", "--quiet")
+check("second feature merged after resolving the conflict", r.returncode == 0 and e.feature_state("hotb")["status"] == "merged", r.stdout + r.stderr)
+check("one conflict recorded", len([x for x in e.runs() if x["kind"] == "conflict"]) == 1, str(e.runs()))
+shared = e.git("show", "dev:shared.txt", cwd=e.remote).stdout
+check("both changes kept, no markers", "hota" in shared and "hotb" in shared and "<<<<" not in shared, shared)
+check("no lesson recorded for a conflict", "never be recorded" not in ((e.project / ".factory/lessons.jsonl").read_text()
+      if (e.project / ".factory/lessons.jsonl").exists() else ""))
+e.cleanup()
+
+scenario("II. risky paths wait for you; CI failure goes back to the implementer; review posted on the PR")
+e = Env("ii", {"risky_paths": "risky*"})
+r = e.factory("go", "risky-one", "--prompt", "x", "--quiet")
+check("risky change: PR opened, not merged, exit 2", r.returncode == 2 and not merges(e) and e.feature_state("risky-one")["status"] == "needs-human", r.stdout + r.stderr)
+body = json.loads((e.gh_dir / "prs.json").read_text())[0]["body"]
+check("PR lists the risky file", "risky-one.txt (waits for you)" in body, body[:1500])
+check("review posted as a PR comment", any(c.startswith("pr comment") for c in e.gh_calls()) and "Factory review: PASS" in (e.gh_dir / "comments.log").read_text())
+e.cleanup()
+e = Env("ii2", extra_env={"FAKE_GH_CI": "fail_once"})
+r = e.factory("go", "india-ci", "--prompt", "x", "--quiet")
+check("CI failure fixed and merged", r.returncode == 0 and e.feature_state("india-ci")["status"] == "merged", r.stdout + r.stderr)
+prompt = sorted((e.project / ".factory/runs/india-ci").glob("*-implement.prompt.md"))[-1].read_text()
+check("the failed CI log reached the implementer", "expected 3 rows, got 2" in prompt and "CI failed" in prompt, prompt[-800:])
+e.cleanup()
+
+scenario("JJ. plan_approval = agent: a medium low-risk plan is approved by the reviewer, high risk still waits")
+e = Env("jj", {"plan_approval": "agent"}, {"FAKE_PLAN_SIZE": "medium"})
+r = e.factory("go", "julia", "--prompt", "x", "--quiet")
+check("approved by the agent and merged", r.returncode == 0 and e.feature_state("julia")["plan_approved"].startswith("agent"), r.stdout + r.stderr)
+r = e.factory("go", "julib", "--prompt", "x", "--quiet", env={"FAKE_PLAN_RISK": "high"})
+check("high-risk plan still stops for you", r.returncode == 2 and e.feature_state("julib")["status"] == "plan-review", r.stdout + r.stderr)
 e.cleanup()
 
 print(f"\n{len(passed)} passed, {len(failed)} failed")

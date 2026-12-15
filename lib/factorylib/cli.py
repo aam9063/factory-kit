@@ -2,12 +2,12 @@
 import argparse
 import sys
 
-from . import backlog, copilot, measure, queue, scaffold, work
+from . import acceptance, backlog, copilot, lessons, measure, queue, scaffold, work
 from .common import VERSION, FactoryError, print_error
 
 EPILOG = """\
 Set up a project:   init, onboard, render, check, hooks, sync, sync-all, protect
-Automated work:     feature, run, gates, review, ship, go, approve
+Automated work:     feature, run, gates, review, ship, go, approve, acceptance, lessons
 Queue and autopilot: queue add|list|pull|run|clear, autopilot, status, board
 Measure and improve: stats, score, trust, prose, improve, import copilot
 Housekeeping:       runners, abort, prune
@@ -73,6 +73,17 @@ def build_parser():
     project(p)
     p.add_argument("--apply", action="store_true")
     p.set_defaults(fn=scaffold.cmd_protect)
+
+    p = sub.add_parser("acceptance", help="sealed acceptance suites: list, show NAME, regen NAME, drop NAME")
+    p.add_argument("action", choices=["list", "show", "regen", "drop"])
+    p.add_argument("name", nargs="?")
+    project(p)
+    p.set_defaults(fn=acceptance.cmd_acceptance)
+
+    p = sub.add_parser("lessons", help="lessons implementers recorded after rejections (shown to later implement calls)")
+    p.add_argument("--clear", action="store_true", help="forget every lesson")
+    project(p)
+    p.set_defaults(fn=lessons.cmd_lessons)
 
     p = sub.add_parser("gates", help="run the configured gates in a folder")
     p.add_argument("path", nargs="?", default=".")

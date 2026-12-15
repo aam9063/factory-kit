@@ -554,6 +554,9 @@ this repository, so future agents do better without more instructions:
 - the Feature Map (docs/feature-map.md) when agents could not find their way,
 - the "## Project notes" section of AGENTS.md, only when nothing mechanical can do the job.
 
+Lessons the implementers recorded after rejections are listed below the scores. A lesson that keeps coming back
+is a pattern: prefer turning it into a check, helper or test over another line of instructions.
+
 Do not edit the managed blocks of AGENTS.md (between factory markers): those come from the kit.
 Do not overfit: if no pattern is supported by at least 3 runs, change nothing except the log.
 Append a dated section to docs/factory-improvements.md: patterns, evidence (feature names), each change with its
@@ -576,6 +579,8 @@ def cmd_improve_project(args):
         print(f"improve: fewer than {args.min_failures}, nothing to do. Not enough evidence to change the project.")
         return
     evidence = improve_input(failures, records, args.days).replace("all projects", root.name)
+    from .lessons import evidence as lesson_evidence
+    evidence += "\n" + lesson_evidence(root, args.days)
     task = PROJECT_IMPROVE_TASK.replace("{pyramid}", PYRAMID).replace("{evidence}", evidence)
     label = stamp()
     name = f"factory-improve-{label[:8]}-{label[9:13]}"

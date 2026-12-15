@@ -20,8 +20,8 @@ BACKLOG_FILE = "odd/backlog.md"
 COLUMNS = ("To do", "Blocked", "In progress", "In review", "Needs you", "Done")
 LABELS = {"To do": "status:todo", "Blocked": "status:blocked", "In progress": "status:in-progress",
           "In review": "status:in-review", "Needs you": "status:needs-you", "Done": "status:done"}
-IN_PROGRESS = ("created", "planning", "implementing", "implemented", "approved", "shipping", "running")
-NEEDS_YOU = ("needs-human", "plan-review", "blocked-conflict", "over-budget", "failed", "error", "review-failed", "blocked")
+IN_PROGRESS = ("created", "planning", "acceptance", "implementing", "implemented", "approved", "shipping", "running")
+NEEDS_YOU = ("needs-human", "plan-review", "blocked-conflict", "over-budget", "failed", "error", "review-failed", "blocked", "ci-failed", "gates-failed", "merge-failed")
 
 BRIEF_PROMPT = """You are the product planner of an automated software factory, running unattended.
 
