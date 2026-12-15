@@ -234,9 +234,9 @@ def prices_path():
     return factory_home() / "copilot" / "prices.conf"
 
 
-def load_prices():
+def load_prices(path=None):
     """(list of (pattern, input, output, cached)), allowance, input_includes_cache). Empty when no file."""
-    path = prices_path()
+    path = Path(path) if path else prices_path()
     rules, allowance, includes = [], 0.0, True
     if not path.exists():
         return rules, allowance, includes

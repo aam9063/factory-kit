@@ -273,6 +273,52 @@ names (never the content), which is what is needed to adjust the parser.
 To import automatically, schedule `factory import copilot` (Windows Task Scheduler, cron or launchd), for example
 once an hour.
 
+## 12. Usage of your coding agents (`factory import claude|codex|opencode|pi|grok|all`)
+
+Every agent you use already writes its sessions to disk. The factory reads only their usage metadata, so all your
+AI work (not only the factory's own headless runs) lands in one place, without servers, collectors or Docker.
+
+| Source | Where it reads | Override |
+|---|---|---|
+| `claude` | Claude Code: `~/.claude/projects/<project>/<session>.jsonl` | `CLAUDE_CONFIG_DIR` |
+| `codex` | Codex CLI: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (and `.zst` with Python 3.14+), `archived_sessions` | `CODEX_HOME` |
+| `opencode` | OpenCode: `opencode.db` (SQLite) or `storage/message/` under `~/.local/share/opencode` (also `%APPDATA%` and `~/Library/Application Support`) | `OPENCODE_DATA_DIR` |
+| `pi` | Pi agents (gentle-shell included): `~/.pi/agent/sessions/` | `PI_CODING_AGENT_DIR` |
+| `grok` | Grok Build: `~/.grok/sessions/`, best effort (format not documented) | `GROK_HOME` |
+| `copilot` | GitHub Copilot: the OpenTelemetry file (section 11) | `--file` |
+
+```bash
+factory import all                    # every agent, then Copilot if its file exists
+factory import claude --days 30       # one agent, only files changed in the last 30 days
+factory import pi --inspect           # what would be read: files, sessions, models (never content)
+factory import all --init-prices      # ~/.factory/prices.conf with the models that need a price
+factory stats --all                   # "Agent usage (imported from session logs)"
+```
+
+What is read: model, input, output, cache read, cache write and reasoning tokens, the cost the agent reports
+itself, tool names and whether a call failed, timestamps, and the working directory (only its last folder name, to
+group by project). What is never written to the telemetry: prompts, responses, code, tool arguments or outputs.
+
+How it stays correct: sessions keep growing, so each import appends only what each session used since the previous
+import, and unchanged files are skipped by size and modification time. Run it as often as you like, or schedule it.
+
+Details per agent:
+
+- **Claude Code** logs each streamed response several times; the importer keeps the last line of each request. Its
+  logs are known to under-report uncached input tokens on some versions, so treat Claude input figures as a lower
+  bound. Cache reads and writes are reported separately.
+- **Codex** writes cumulative totals; its input includes cached tokens, which the importer separates.
+- **OpenCode** and **Pi** report their own cost per message, which `stats` uses as is.
+- **Claude Code, Codex and Grok Build** report no cost. `stats` prices them with `~/.factory/prices.conf`
+  (same format as the Copilot file, rates per 1 million tokens). On a subscription this is the API-equivalent value
+  of the work, not what you pay.
+- **Grok Build**: the session format is not documented, so any record with a usage block is counted. If nothing is
+  imported, `factory import grok --inspect` prints the line shapes (keys only) needed to adjust the reader.
+
+Note that the factory's own runs (`claude -p`, `pi -p`) also leave session logs, so their tokens appear here as well.
+The delivery statistics above them count minutes and attempts; this section counts tokens, so nothing is added twice
+within one section.
+
 ## What this does not do (yet)
 
 - It does not measure the escape rate (bugs found after merge). Until it does, note reverts and hotfixes in the

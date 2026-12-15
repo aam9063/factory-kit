@@ -491,6 +491,99 @@ value, missing = _est({"by_model": {"gpt-5-mini": [1200, 300, 600], "other": [10
 check("estimate math: cached input at the cached rate, unknown models reported", abs(value - 0.00306) < 1e-9 and missing == {"other"}, str((value, missing)))
 e.cleanup()
 
+scenario("CC. import agents: Claude Code, Codex, OpenCode, Pi and Grok usage from local logs, no content")
+home = None
+e = Env("cc")
+home = e.tmp / "home"
+env_dirs = {"CLAUDE_CONFIG_DIR": str(home / ".claude"), "CODEX_HOME": str(home / ".codex"),
+            "OPENCODE_DATA_DIR": str(home / ".local/share/opencode"), "PI_CODING_AGENT_DIR": str(home / ".pi/agent"),
+            "GROK_HOME": str(home / ".grok")}
+e.env.update(env_dirs)
+def jl(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+claude = home / ".claude/projects/-work-shop/s1.jsonl"
+jl(claude, [
+    {"type": "user", "sessionId": "s1", "cwd": "/work/shop", "timestamp": "2026-12-14T10:00:00Z", "message": {"role": "user", "content": "SECRET PROMPT"}},
+    {"type": "assistant", "sessionId": "s1", "requestId": "r1", "timestamp": "2026-12-14T10:00:05Z",
+     "message": {"model": "claude-sonnet-5-5", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "SECRET"}}],
+                 "usage": {"input_tokens": 1, "output_tokens": 5, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20}}},
+    {"type": "assistant", "sessionId": "s1", "requestId": "r1", "timestamp": "2026-12-14T10:00:06Z",
+     "message": {"model": "claude-sonnet-5-5", "content": [], "usage": {"input_tokens": 10, "output_tokens": 50, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 200}}},
+    {"type": "user", "sessionId": "s1", "timestamp": "2026-12-14T10:00:07Z",
+     "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "SECRET OUTPUT"}]}},
+])
+jl(home / ".codex/sessions/2026/12/14/rollout-2026-12-14T10-00-00-abc.jsonl", [
+    {"timestamp": "2026-12-14T11:00:00Z", "type": "session_meta", "payload": {"id": "abc", "cwd": "/work/api"}},
+    {"timestamp": "2026-12-14T11:00:01Z", "type": "turn_context", "payload": {"model": "gpt-5-codex", "cwd": "/work/api"}},
+    {"timestamp": "2026-12-14T11:00:02Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 300, "cached_input_tokens": 100, "output_tokens": 40, "reasoning_output_tokens": 7}}}},
+    {"timestamp": "2026-12-14T11:00:03Z", "type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": "SECRET"}},
+    {"timestamp": "2026-12-14T11:00:04Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 600, "cached_input_tokens": 200, "output_tokens": 80, "reasoning_output_tokens": 9}}}},
+])
+oc = home / ".local/share/opencode/storage/message/ses_1/msg_1.json"
+oc.parent.mkdir(parents=True, exist_ok=True)
+oc.write_text(json.dumps({"role": "assistant", "sessionID": "ses_1", "modelID": "deepseek-v4-flash", "cost": 0.002,
+                          "path": {"cwd": "/work/letra"}, "time": {"created": 1765700000000},
+                          "tokens": {"input": 200, "output": 20, "reasoning": 0, "cache": {"read": 50, "write": 0}}}))
+import sqlite3 as _sq
+db = _sq.connect(str(home / ".local/share/opencode/opencode.db"))
+db.execute("CREATE TABLE message (id TEXT, session_id TEXT, data TEXT)")
+db.execute("INSERT INTO message VALUES (?,?,?)", ("m2", "ses_2", json.dumps({"role": "assistant", "modelID": "kimi-k3", "cost": 0.01,
+           "time": {"created": 1765700100000}, "tokens": {"input": 70, "output": 7, "cache": {"read": 0, "write": 0}}})))
+db.commit(); db.close()
+pi = home / ".pi/agent/sessions/--work-track--/2026-12-14_p1.jsonl"
+jl(pi, [
+    {"type": "session", "id": "p1", "cwd": "/work/track", "timestamp": "2026-12-14T12:00:00Z"},
+    {"type": "message", "message": {"role": "assistant", "provider": "nan", "model": "deepseek-v4-flash", "timestamp": 1765713600000,
+     "usage": {"input": 400, "output": 60, "cacheRead": 300, "cacheWrite": 0, "totalTokens": 760, "cost": {"total": 0.0004}}}},
+    {"type": "message", "message": {"role": "toolResult", "toolName": "bash", "isError": True, "content": [{"type": "text", "text": "SECRET"}]}},
+])
+jl(home / ".grok/sessions/g1/events.jsonl", [
+    {"id": "e1", "timestamp": "2026-12-14T13:00:00Z", "response": {"model": "grok-build", "usage": {"prompt_tokens": 90, "completion_tokens": 9}}},
+])
+r = e.factory("import", "all")
+check("import all reads every agent", r.returncode == 0 and all(t in r.stdout for t in ("claude", "codex", "opencode", "pi", "grok")), r.stdout + r.stderr)
+tele_path = home / ".factory/telemetry/runs.jsonl"
+rows = [json.loads(l) for l in tele_path.read_text().splitlines() if '"kind": "usage"' in l]
+by_tool = {}
+for row in rows:
+    by_tool.setdefault(row["tool"], []).append(row)
+c = by_tool.get("claude", [{}])[0]
+check("claude: last line per request, cache split, failed tool, project from cwd",
+      c.get("input_tokens") == 10 and c.get("output_tokens") == 50 and c.get("cache_read_tokens") == 1000 and c.get("cache_write_tokens") == 200
+      and c.get("failed_tools") == ["Bash"] and c.get("project") == "shop", str(c))
+x = by_tool.get("codex", [{}])[0]
+check("codex: cumulative totals, cached input separated", x.get("input_tokens") == 400 and x.get("cache_read_tokens") == 200
+      and x.get("output_tokens") == 80 and x.get("reasoning_tokens") == 9 and x.get("model") == "gpt-5-codex", str(x))
+o = by_tool.get("opencode", [])
+check("opencode: file storage and SQLite, with its own cost", sorted(r["input_tokens"] for r in o) == [70, 200]
+      and abs(sum(r["reported_cost"] for r in o) - 0.012) < 1e-9, str(o))
+pr = by_tool.get("pi", [{}])[0]
+check("pi: usage, cost and failed tool", pr.get("input_tokens") == 400 and pr.get("reported_cost") == 0.0004 and pr.get("failed_tools") == ["bash"], str(pr))
+g = by_tool.get("grok", [{}])[0]
+check("grok: best-effort usage block", g.get("input_tokens") == 90 and g.get("output_tokens") == 9, str(g))
+check("no content reaches the telemetry", "SECRET" not in tele_path.read_text())
+r = e.factory("import", "all")
+check("a second import adds nothing", len([l for l in tele_path.read_text().splitlines() if '"kind": "usage"' in l]) == len(rows), r.stdout)
+jl(pi, [{"type": "message", "message": {"role": "assistant", "model": "deepseek-v4-flash", "timestamp": 1765713700000,
+         "usage": {"input": 100, "output": 10, "cacheRead": 0, "cacheWrite": 0, "cost": {"total": 0.0001}}}}])
+e.factory("import", "pi")
+new_rows = [json.loads(l) for l in tele_path.read_text().splitlines() if '"tool": "pi"' in l]
+check("a growing session imports only the delta", len(new_rows) == 2 and new_rows[-1]["input_tokens"] == 100 and new_rows[-1]["reported_cost"] == 0.0001, str(new_rows))
+r = e.factory("import", "all", "--init-prices")
+prices = home / ".factory/prices.conf"
+check("init-prices lists models without their own cost", "# claude-sonnet-5-5 = input" in prices.read_text()
+      and "# gpt-5-codex = input" in prices.read_text() and "deepseek" not in prices.read_text().split("remove the #")[1], prices.read_text())
+prices.write_text(prices.read_text() + "claude-sonnet-* = 3, 15, 0.3\ngpt-5-* = 1, 10, 0.1\ngrok-* = 2, 10\n")
+r = e.factory("stats", "--all")
+check("stats shows usage per tool, top projects and failing tools", "Agent usage (imported from session logs)" in r.stdout
+      and "top projects:" in r.stdout and "Bash 1" in r.stdout and "no price for" not in r.stdout, r.stdout)
+r = e.factory("import", "claude", "--inspect")
+check("inspect reports files and models", "1 file(s) found" in r.stdout and "claude-sonnet-5-5" in r.stdout, r.stdout)
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))

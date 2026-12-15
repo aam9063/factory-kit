@@ -189,14 +189,16 @@ def build_parser():
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=measure.cmd_improve)
 
-    p = sub.add_parser("import", help="import external telemetry into ~/.factory/telemetry (copilot: VS Code Copilot Chat and Copilot CLI)")
-    p.add_argument("source", choices=["copilot"])
-    p.add_argument("--file", help="JSON-lines file written by Copilot's OpenTelemetry file exporter (default: ~/.factory/copilot/otel.jsonl)")
-    p.add_argument("--print-settings", action="store_true", help="print the VS Code settings and CLI variable that write that file")
-    p.add_argument("--inspect", action="store_true", help="show what the file contains (shapes and span names, no content)")
-    p.add_argument("--truncate", action="store_true", help="empty the file after a successful import")
-    p.add_argument("--init-prices", action="store_true", help="create or extend ~/.factory/copilot/prices.conf for the AI Credits estimate")
-    p.set_defaults(fn=copilot.cmd_import_copilot)
+    p = sub.add_parser("import", help="import agent usage into ~/.factory/telemetry from local files: claude, codex, opencode, pi, grok, copilot, or all")
+    p.add_argument("source", choices=["all", "claude", "codex", "opencode", "pi", "grok", "copilot"])
+    p.add_argument("--days", type=int, help="only session files changed in the last N days (agents)")
+    p.add_argument("--inspect", action="store_true", help="show what would be read: files, sessions, models, shapes (never content)")
+    p.add_argument("--init-prices", action="store_true",
+                   help="create or extend the price file: ~/.factory/prices.conf (agents) or ~/.factory/copilot/prices.conf (copilot)")
+    p.add_argument("--file", help="copilot: JSON-lines file written by Copilot's OpenTelemetry file exporter")
+    p.add_argument("--print-settings", action="store_true", help="copilot: print the VS Code settings and CLI variable that write that file")
+    p.add_argument("--truncate", action="store_true", help="copilot: empty the file after a successful import")
+    p.set_defaults(fn=cmd_import)
 
     p = sub.add_parser("trust", help="has the factory earned automerge in this project? (trust gate)")
     project(p)
@@ -209,6 +211,15 @@ def build_parser():
     p = sub.add_parser("version")
     p.set_defaults(fn=lambda a: print(VERSION))
     return parser
+
+
+def cmd_import(args):
+    from . import agents
+    if args.source == "copilot":
+        return copilot.cmd_import_copilot(args)
+    agents.cmd_import_agents(args)
+    if args.source == "all" and not (args.inspect or args.init_prices) and copilot.default_file().exists():
+        copilot.cmd_import_copilot(args)
 
 
 def main():

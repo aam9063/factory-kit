@@ -300,6 +300,45 @@ def stats_text(records, scope):
         if failing:
             out.append("  failing tools: " + ", ".join(f"{k} {v}" for k, v in sorted(failing.items(), key=lambda x: -x[1])[:8]))
 
+    usage = [r for r in records if r.get("kind") == "usage"]
+    if usage:
+        from .agents import estimate as usage_cost, prices_path
+        from .copilot import load_prices
+        rules, _, _ = load_prices(prices_path())
+        out += ["", "Agent usage (imported from session logs)",
+                f"  {'tool':<9} {'sessions':>8} {'input':>12} {'output':>11} {'cache %':>8} {'tools':>7} {'failed':>7} {'cost $':>9}"]
+        missing = set()
+        for tool in sorted({r["tool"] for r in usage}):
+            mine = [r for r in usage if r["tool"] == tool]
+            inp = sum(r["input_tokens"] for r in mine)
+            cached = sum(r["cache_read_tokens"] for r in mine)
+            costs = [usage_cost(r, rules) for r in mine]
+            for _, lacking in costs:
+                missing |= lacking
+            cost = sum(c for c, _ in costs)
+            share = 100 * cached / (inp + cached) if inp + cached else 0
+            out.append(f"  {tool:<9} {len({r['session'] for r in mine}):>8} {inp:>12} {sum(r['output_tokens'] for r in mine):>11} "
+                       f"{share:>7.0f}% {sum(r['tool_calls'] for r in mine):>7} {sum(r['tool_errors'] for r in mine):>7} "
+                       f"{(f'{cost:.2f}' if cost else '-'):>9}")
+        models = {}
+        for r in usage:
+            for model, u in (r.get("by_model") or {}).items():
+                models[(r["tool"], model)] = models.get((r["tool"], model), 0) + u[0] + u[1]
+        out.append("  top models: " + ", ".join(f"{m} ({t}) {n}" for (t, m), n in sorted(models.items(), key=lambda x: -x[1])[:6]))
+        projects = {}
+        for r in usage:
+            projects[r["project"]] = projects.get(r["project"], 0) + r["input_tokens"] + r["output_tokens"]
+        out.append("  top projects: " + ", ".join(f"{p} {n}" for p, n in sorted(projects.items(), key=lambda x: -x[1])[:6]))
+        failing = {}
+        for r in usage:
+            for tool in r.get("failed_tools", []):
+                failing[tool] = failing.get(tool, 0) + 1
+        if failing:
+            out.append("  failing tools (sessions): " + ", ".join(f"{k} {v}" for k, v in sorted(failing.items(), key=lambda x: -x[1])[:8]))
+        if missing:
+            out.append("  no price for: " + ", ".join(sorted(missing)) + " (factory import all --init-prices)")
+        out.append("  cost: what Pi and OpenCode report, else API-equivalent prices from ~/.factory/prices.conf")
+
     scores = [r for r in records if r.get("kind") == "score" and r.get("score") is not None]
     if scores:
         out += ["", "Scorers", f"  {'scorer':<16} {'runs':>5} {'pass %':>7} {'avg':>6}"]
