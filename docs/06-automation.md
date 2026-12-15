@@ -127,4 +127,4 @@ model_review_high = claude-opus-5-5
 
 ## Testing the kit itself
 
-`python3 tests/smoke_test.py` runs 119 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.
+`python3 tests/smoke_test.py` runs 133 checks end to end with fake runners, a fake `gh`, a fake RDD and a local bare remote. It proves the pipeline logic and the guards. It does not prove that the real CLIs accept the flags in `runners.conf`.

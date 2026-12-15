@@ -53,6 +53,9 @@ DEFAULTS = {
     "verify_start": "",
     "runner_verify": "claude-verify",
     "model_verify": "",
+    # backlog and kanban
+    "backlog_github": "off",
+    "board_refresh": "20",
     # shared board between parallel features
     "board": "on",
     "board_days": "2",

@@ -23,6 +23,7 @@ feature, on any runtime (Claude Code, Codex, OpenCode, Pi). This kit adds everyt
 - [How a feature is delivered](#how-a-feature-is-delivered)
 - [Branches and what is never automated](#branches-and-what-is-never-automated)
 - [Who does what: agents, models and tools](#who-does-what-agents-models-and-tools)
+- [From a brief to done: backlog and board](#from-a-brief-to-done-backlog-and-board)
 - [Parallel features and the shared board](#parallel-features-and-the-shared-board)
 - [How the factory gets better](#how-the-factory-gets-better)
 - [Where checks belong: the pyramid](#where-checks-belong-the-pyramid)
@@ -200,6 +201,53 @@ sequenceDiagram
 `runners.conf` says how to call each CLI headless (`claude -p`, `pi -p`, `codex exec`). Override it in
 `~/.factory/runners.conf` or per project in `.factory/runners.conf`. `factory runners` shows the resolved commands.
 
+## From a brief to done: backlog and board
+
+You write a brief; the factory does the rest. A planner turns it into a backlog of epics and user stories with
+acceptance criteria and dependencies. You review it once and approve it. From then on the orchestrator decides what
+runs, in which order and how many at a time, and the board shows where every story is.
+
+```mermaid
+flowchart LR
+    BRIEF["docs/brief.md<br/>written by you"] -- "factory brief" --> BL["odd/backlog.md<br/>epics, stories,<br/>acceptance, after:"]
+    BL -- "you review and edit" --> BL
+    BL -- "factory backlog approve" --> Q[("Queue<br/>stories + dependencies")]
+    BL -. "--github" .-> GH["GitHub issues<br/>epic, story, status labels"]
+    Q -- "dependencies merged" --> ORCH["Orchestrator<br/>queue run / autopilot"]
+    ORCH -- "one pipeline per story,<br/>N in parallel" --> PIPE["plan, implement, verify,<br/>review, PR, merge"]
+    PIPE --> Q
+    ORCH --> BOARD["Board<br/>terminal, board.html,<br/>GitHub labels"]
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Blocked: approved, dependencies pending
+    [*] --> ToDo: approved, no pending dependencies
+    Blocked --> ToDo: dependencies merged
+    ToDo --> InProgress: orchestrator starts it
+    InProgress --> InReview: PR opened
+    InProgress --> NeedsYou: plan to approve, failure, budget
+    InReview --> Done: merged into dev (factory or you)
+    InReview --> NeedsYou: review asks for a human
+    NeedsYou --> InProgress: you approve or retry
+    Done --> [*]
+    ToDo: To do
+    InProgress: In progress
+    InReview: In review
+    NeedsYou: Needs you
+```
+
+- **The board is computed, not reported.** The factory derives each column from its own state (queue, feature
+  state, PR), so a story is only Done when it is really merged. Agents never move cards; they share notes with
+  each other on the shared board.
+- **You only step in for human decisions:** the backlog, risky plans, PRs the trust gate leaves for you, and stuck
+  stories. When you merge a PR on GitHub, the next cycle notices and the stories waiting for it start on their own.
+- `.factory/board.html` reloads itself in the browser; with `--github` every story issue moves between `status:*`
+  labels and is closed when merged.
+
+Full guide: `docs/08-backlog-and-board.md`.
+
 ## Parallel features and the shared board
 
 With `factory queue run --parallel 2`, several features are built at once. The agents never chat with each other
@@ -343,6 +391,15 @@ factory onboard
 factory check --run
 ```
 
+### From a brief
+
+```bash
+factory brief docs/brief.md                           # backlog with epics, user stories and dependencies
+factory backlog approve --github                      # queue every story (and create GitHub issues)
+factory autopilot --max-features 10 --parallel 2      # the orchestrator delivers them in order
+factory board                                         # kanban: To do, Blocked, In progress, In review, Needs you, Done
+```
+
 ### Automation
 
 ```bash
@@ -352,7 +409,6 @@ factory queue add "dark mode" --prompt "..."          # queue several features
 factory queue pull                                    # GitHub issues labeled "factory" become tasks
 factory queue run --parallel 2
 factory autopilot --pull-issues --max-features 5      # unattended loop, bounded
-factory board                                         # what parallel features change and share
 factory status                                        # features and queue
 ```
 
@@ -391,8 +447,9 @@ factory-kit/
 ├── lib/factorylib/           the CLI (Python standard library only)
 │   ├── scaffold.py           init, sync, check, hooks, protect, runners
 │   ├── work.py               worktrees, plan, implement, gates, red check, verify, review, ship, budgets
-│   ├── board.py              shared board between parallel features
-│   ├── queue.py              queue, GitHub issue intake, autopilot
+│   ├── board.py              shared board between parallel features (files, overlaps, notes)
+│   ├── backlog.py            brief to backlog, approval, kanban board, GitHub issue sync
+│   ├── queue.py              queue with dependencies, GitHub issue intake, autopilot
 │   ├── measure.py            telemetry, scorers, stats, trust gate, prose budget, improve
 │   ├── agents.py             imports usage from Claude Code, Codex, OpenCode, Pi and Grok Build session logs
 │   └── copilot.py            imports GitHub Copilot OpenTelemetry files into the telemetry
@@ -411,7 +468,7 @@ factory-kit/
 ├── prompts/onboarding.md     prompt for an agent to fill in a project's config
 ├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
 ├── runtimes.yaml             which runtime and model you use for what
-├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (119 checks)
+├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (133 checks)
 ├── docs/                     step-by-step guides
 └── VERSION
 ```
@@ -428,4 +485,5 @@ factory-kit/
 | `docs/05-open-questions.md` | What could not be confirmed in the documentation |
 | `docs/06-automation.md` | The automation: pipeline, commands, shared board, safety model, setup checklist |
 | `docs/07-measurement.md` | Planning gate, red check, budgets, scorers, stats, trust gate, prose budget, verification, improve, agent and Copilot usage |
+| `docs/08-backlog-and-board.md` | From a brief to done: backlog, orchestrator and kanban board |
 | `docs/improvement-log.md` | What each self-improvement run changed and why |

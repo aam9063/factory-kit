@@ -2,7 +2,7 @@
 import argparse
 import sys
 
-from . import copilot, measure, queue, scaffold, work
+from . import backlog, copilot, measure, queue, scaffold, work
 from .common import VERSION, FactoryError, print_error
 
 EPILOG = """\
@@ -121,9 +121,25 @@ def build_parser():
     project(p)
     p.set_defaults(fn=work.cmd_approve)
 
-    p = sub.add_parser("board", help="shared board: features in progress, overlapping files and agent notes")
+    p = sub.add_parser("brief", help="turn a brief into odd/backlog.md: epics, user stories, acceptance criteria, dependencies")
+    p.add_argument("path")
+    p.add_argument("--force", action="store_true", help="replace an existing backlog")
+    p.add_argument("--runner")
+    p.add_argument("--model")
+    p.add_argument("--quiet", action="store_true")
     project(p)
-    p.set_defaults(fn=work.cmd_board)
+    p.set_defaults(fn=backlog.cmd_brief)
+
+    p = sub.add_parser("backlog", help="show (default) or approve odd/backlog.md: approve queues every story with its dependencies")
+    p.add_argument("action", nargs="?", default="show", choices=["show", "approve"])
+    p.add_argument("--github", action="store_true", help="also create one GitHub issue per epic and story, kept in sync with the board")
+    p.add_argument("--allow-questions", action="store_true", help="approve even if the backlog has open questions")
+    project(p)
+    p.set_defaults(fn=backlog.cmd_backlog)
+
+    p = sub.add_parser("board", help="kanban (To do, Blocked, In progress, In review, Needs you, Done) plus agents' shared notes")
+    project(p)
+    p.set_defaults(fn=backlog.cmd_board)
 
     p = sub.add_parser("status", help="features and queue")
     project(p)
@@ -143,6 +159,7 @@ def build_parser():
     p.add_argument("action", choices=["add", "list", "pull", "run", "clear"])
     p.add_argument("title", nargs="?")
     add_task_args(p)
+    p.add_argument("--after", help="add: comma list of features that must be merged first")
     p.add_argument("--runner")
     p.add_argument("--model")
     p.add_argument("--parallel", type=int, default=1)

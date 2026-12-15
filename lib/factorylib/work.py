@@ -1017,6 +1017,11 @@ def record_delivery(root, conf, name, outcome, start, quiet=False):
         "red": (state.get("red") or {}).get("status"), "plan": (state.get("plan") or {}).get("size"),
     })
     try:
+        from .backlog import render_board
+        render_board(root)
+    except Exception:
+        pass
+    try:
         from .measure import run_scorers
         run_scorers(root, conf, state, outcome["status"], quiet=quiet)
     except Exception as error:  # scoring is advisory
@@ -1167,6 +1172,32 @@ def cmd_prune(args):
     print(f"Pruned {removed} finished feature(s).")
 
 
-def cmd_board(args):
+def refresh_prs(root):
+    """Features waiting in review: if you merged (or closed) their PR on GitHub, record it."""
+    if not has("gh"):
+        return 0
+    changed = 0
+    for state in all_states(root):
+        if state.get("status") not in ("pr-open", "needs-human") or not state.get("pr_url"):
+            continue
+        res = run(["gh", "pr", "view", state["pr_url"], "--json", "state"], cwd=root)
+        if res.returncode != 0:
+            continue
+        try:
+            pr_state = str(json.loads(res.stdout or "{}").get("state", "")).upper()
+        except ValueError:
+            continue
+        if pr_state == "MERGED":
+            state.update(status="merged", note="PR merged by you")
+        elif pr_state == "CLOSED":
+            state.update(status="abandoned", note="PR closed without merging")
+        else:
+            continue
+        save_state(root, state["name"], state)
+        changed += 1
+    return changed
+
+
+def cmd_shared_board(args):
     root = main_root(args.project)
     print(board.board_text(root, read_conf(root)))

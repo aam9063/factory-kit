@@ -28,7 +28,8 @@ elif args[:2] == ["pr", "create"]:
     print(pr["url"])
 elif args[:2] == ["pr", "view"]:
     pr = next(p for p in prs if p["url"] == args[2])
-    print(json.dumps({"baseRefName": os.environ.get("FAKE_GH_FORCE_BASE") or pr["base"]}))
+    print(json.dumps({"baseRefName": os.environ.get("FAKE_GH_FORCE_BASE") or pr["base"],
+                      "state": {"merged": "MERGED", "closed": "CLOSED"}.get(pr["state"], "OPEN")}))
 elif args[:2] == ["pr", "checks"]:
     if os.environ.get("FAKE_GH_CI") == "fail":
         print("some checks failed"); sys.exit(1)
@@ -48,6 +49,31 @@ elif args[:2] == ["issue", "list"]:
     f = state_dir / "issues.json"
     print(f.read_text() if f.exists() else "[]")
 elif args[:2] == ["issue", "comment"]:
+    pass
+elif args[:2] == ["issue", "create"]:
+    f = state_dir / "created_issues.json"
+    issues = json.loads(f.read_text()) if f.exists() else []
+    labels = [args[i + 1] for i, a in enumerate(args) if a == "--label"]
+    issue = {"number": 100 + len(issues), "title": opt("--title"), "labels": labels, "state": "open",
+             "body": Path(opt("--body-file")).read_text()}
+    issues.append(issue); f.write_text(json.dumps(issues))
+    print(f"https://example.test/issues/{issue['number']}")
+elif args[:2] == ["issue", "edit"]:
+    f = state_dir / "created_issues.json"
+    issues = json.loads(f.read_text())
+    issue = next(i for i in issues if i["number"] == int(args[2]))
+    for i, a in enumerate(args):
+        if a == "--add-label":
+            issue["labels"].append(args[i + 1])
+        if a == "--remove-label" and args[i + 1] in issue["labels"]:
+            issue["labels"].remove(args[i + 1])
+    f.write_text(json.dumps(issues))
+elif args[:2] == ["issue", "close"]:
+    f = state_dir / "created_issues.json"
+    issues = json.loads(f.read_text())
+    next(i for i in issues if i["number"] == int(args[2]))["state"] = "closed"
+    f.write_text(json.dumps(issues))
+elif args[:2] == ["label", "create"]:
     pass
 elif args[:2] == ["repo", "view"]:
     print(json.dumps({"nameWithOwner": "me/demo"}))

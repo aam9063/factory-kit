@@ -2,9 +2,9 @@
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-from .common import FactoryError, fdir, has, main_root, now, read_conf, read_json, run, slugify, write_json
+from .common import FactoryError, all_states, fdir, has, main_root, now, read_conf, read_json, run, slugify, write_json
 from . import work
 
 
@@ -22,22 +22,35 @@ def list_items(root):
     return [item for item in items if item]
 
 
-def save_item(root, item):
+def save_item(root, item, render=True):
     item["updated"] = now()
     write_json(queue_dir(root) / f"{item['id']}.json", item)
+    if render:
+        try:
+            from .backlog import render_board
+            render_board(root)
+        except Exception:  # the board is a view: never let it break the queue
+            pass
 
 
-def add_item(root, title, prompt, runner=None, model=None, issue=None):
+def add_item(root, title, prompt, runner=None, model=None, issue=None, feature=None, after=None, extra=None):
     existing = list_items(root)
     if issue is not None and any(i.get("issue") == issue for i in existing):
         return None
+    feature = slugify(feature or title)
     number = 1 + max([int(i["id"].split("-")[0]) for i in existing] or [0])
     item = {
-        "id": f"{number:03d}-{slugify(title)[:40]}", "title": title, "prompt": prompt, "runner": runner, "model": model,
-        "issue": issue, "status": "queued", "feature": slugify(title), "created": now(), "result": "",
+        "id": f"{number:03d}-{feature[:40]}", "title": title, "prompt": prompt, "runner": runner, "model": model,
+        "issue": issue, "status": "queued", "feature": feature, "after": [slugify(a) for a in after or []],
+        "created": now(), "result": "", **(extra or {}),
     }
     save_item(root, item)
     return item
+
+
+def waiting_for(item, states):
+    """Dependencies of a queue item that are not merged into the integration branch yet."""
+    return [d for d in item.get("after") or [] if (states.get(d) or {}).get("status") != "merged"]
 
 
 def stop_requested(root):
@@ -50,24 +63,19 @@ def comment_issue(root, item, text):
 
 
 def run_queue(root, conf, parallel=1, limit=None, quiet=True):
-    pending = [i for i in list_items(root) if i["status"] == "queued"]
-    if limit is not None:
-        pending = pending[:limit]
-    if not pending:
+    """Deliver queued items in order, as soon as their dependencies are merged, up to `parallel` at a time."""
+    try:
+        from .backlog import refresh
+        refresh(root, conf)
+    except Exception:
+        pass
+    if not [i for i in list_items(root) if i["status"] == "queued"]:
         print("Queue is empty.")
         return []
     lock = threading.Lock()
-    results = []
+    results, running, started = [], {}, 0
 
     def worker(item):
-        if stop_requested(root):
-            return item
-        over = work.budget_problem(root, conf)
-        if over:
-            print(f"skip    {item['id']}  {over}", flush=True)
-            return item
-        item["status"] = "running"
-        save_item(root, item)
         print(f"start   {item['id']}", flush=True)
         try:
             outcome = work.deliver(
@@ -88,8 +96,42 @@ def run_queue(root, conf, parallel=1, limit=None, quiet=True):
         return item
 
     with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
-        for done in pool.map(worker, pending):
-            results.append(done)
+        while True:
+            can_start = not stop_requested(root) and (limit is None or started < limit)
+            if can_start:
+                over = work.budget_problem(root, conf)
+                if over:
+                    print(f"stop    {over}", flush=True)
+                    can_start = False
+            if can_start:
+                states = {s["name"]: s for s in all_states(root)}
+                busy = {i["feature"] for i in running.values()}
+                for item in [i for i in list_items(root) if i["status"] == "queued"]:
+                    if len(running) >= max(1, parallel) or (limit is not None and started >= limit):
+                        break
+                    if item["feature"] in busy or waiting_for(item, states):
+                        continue
+                    item["status"] = "running"
+                    save_item(root, item)
+                    running[pool.submit(worker, item)] = item
+                    busy.add(item["feature"])
+                    started += 1
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                running.pop(future)
+                results.append(future.result())
+                try:
+                    from .backlog import refresh
+                    refresh(root, conf)
+                except Exception:
+                    pass
+    states = {s["name"]: s for s in all_states(root)}
+    for item in [i for i in list_items(root) if i["status"] == "queued"]:
+        deps = waiting_for(item, states)
+        if deps:
+            print(f"waiting {item['id']}  needs {', '.join(deps)} merged first", flush=True)
     return results
 
 
@@ -114,14 +156,18 @@ def cmd_queue(args):
         if not args.title:
             raise FactoryError("usage: factory queue add \"title\" [--prompt TEXT | --prompt-file FILE]")
         prompt = work.read_task(args) if (args.prompt or args.prompt_file) else args.title
-        item = add_item(root, args.title, prompt, runner=args.runner, model=args.model)
+        after = [a.strip() for a in (args.after or "").split(",") if a.strip()]
+        item = add_item(root, args.title, prompt, runner=args.runner, model=args.model, after=after)
         print(f"Queued {item['id']}")
     elif args.action == "list":
         items = list_items(root)
         if not items:
             print("Queue is empty.")
+        states = {s["name"]: s for s in all_states(root)}
         for item in items:
-            print(f"{item['id']:<34} {item['status']:<8} {item.get('result', '')}")
+            deps = waiting_for(item, states) if item["status"] == "queued" else []
+            extra = f"waiting for {', '.join(deps)}" if deps else item.get("result", "")
+            print(f"{item['id']:<34} {item['status']:<8} {extra}")
     elif args.action == "pull":
         print(f"Added {pull_issues(root, args.label, args.limit)} issue(s) from label '{args.label}'.")
     elif args.action == "run":
@@ -158,13 +204,13 @@ def cmd_autopilot(args):
             if added:
                 print(f"autopilot: pulled {added} issue(s)", flush=True)
         queued = [i for i in list_items(root) if i["status"] == "queued"]
-        if queued:
-            batch = min(len(queued), args.max_features - processed)
-            run_queue(root, conf, parallel=args.parallel, limit=batch)
-            processed += batch
-        elif args.once:
-            print("autopilot: nothing queued.")
+        started = run_queue(root, conf, parallel=args.parallel, limit=args.max_features - processed) if queued else []
+        processed += len(started)
+        if not started and args.once:
+            print("autopilot: nothing ready to start." if queued else "autopilot: nothing queued.")
             break
+        if not started and queued:
+            print(f"autopilot: {len(queued)} item(s) waiting for dependencies or your review; checking again in {args.interval} s.", flush=True)
         if args.once:
             break
         if processed >= args.max_features:

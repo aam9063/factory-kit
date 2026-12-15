@@ -11,6 +11,45 @@ if grep -q "You are the planner" "$1"; then
   echo "RESULT: DONE"
   exit 0
 fi
+if grep -q "You are the product planner" "$1"; then
+  mkdir -p odd
+  cat > odd/backlog.md <<'BACKLOG'
+# Backlog
+
+A tool for athletics coaches to plan training.
+
+## E1 Foundation
+The project skeleton.
+
+### S1 setup: Project foundation | size M | risk low | after: -
+As a developer, I want a skeleton, so that stories can be delivered.
+Acceptance:
+- tests run
+
+## E2 Coaching
+Coaches manage athletes.
+
+### S2 login: Coaches log in | size S | risk low | after: setup
+As a coach, I want to log in, so that my data is private.
+Acceptance:
+- a coach can log in
+
+### S3 reports: Weekly report | size S | risk low | after: setup
+As a coach, I want a weekly report.
+Acceptance:
+- the report lists sessions
+
+### S4 profile: Coach profile | size S | risk low | after: login
+As a coach, I want a profile page.
+Acceptance:
+- the profile shows the name
+
+## Open questions
+BACKLOG
+  if [ -n "$FAKE_BRIEF_QUESTION" ]; then echo "- Which units, km or miles?" >> odd/backlog.md; fi
+  echo "RESULT: DONE"
+  exit 0
+fi
 if grep -q "self-improvement agent" "$1"; then
   mkdir -p docs
   echo "## $(date +%F) improvement" >> docs/improvement-log.md

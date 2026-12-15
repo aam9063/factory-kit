@@ -329,7 +329,7 @@ r = e.factory("go", "tango-two", "--prompt", "x", "--quiet")
 check("daily budget blocks a new feature", r.returncode == 2 and "daily budget" in r.stdout, r.stdout + r.stderr)
 e.factory("queue", "add", "uniform")
 r = e.factory("queue", "run")
-check("queue skips items when the daily budget is spent", "skip" in r.stdout and "uniform.txt" not in e.remote_files("dev"), r.stdout)
+check("queue stops starting items when the daily budget is spent", "daily budget" in r.stdout and "uniform.txt" not in e.remote_files("dev"), r.stdout)
 e.cleanup()
 
 scenario("U. improve: needs enough failures, opens a PR on the kit, never merges")
@@ -582,6 +582,61 @@ check("stats shows usage per tool, top projects and failing tools", "Agent usage
       and "top projects:" in r.stdout and "Bash 1" in r.stdout and "no price for" not in r.stdout, r.stdout)
 r = e.factory("import", "claude", "--inspect")
 check("inspect reports files and models", "1 file(s) found" in r.stdout and "claude-sonnet-5-5" in r.stdout, r.stdout)
+e.cleanup()
+
+scenario("DD. brief to backlog to board: epics, stories, dependencies, GitHub issues, all done by the orchestrator")
+e = Env("dd")
+(e.project / "docs").mkdir(exist_ok=True)
+(e.project / "docs" / "brief.md").write_text("Build a tool for athletics coaches: login, weekly report, profile.\n")
+r = e.factory("brief", "docs/brief.md")
+check("brief writes the backlog and lists the stories", r.returncode == 0 and (e.project / "odd/backlog.md").exists()
+      and "S4" in r.stdout and "factory backlog approve" in r.stdout, r.stdout + r.stderr)
+r = e.factory("brief", "docs/brief.md")
+check("brief refuses to overwrite without --force", r.returncode != 0 and "--force" in (r.stdout + r.stderr))
+bl = e.project / "odd/backlog.md"
+bl.write_text(bl.read_text() + "- Which units, km or miles?\n")
+r = e.factory("backlog", "approve")
+check("open questions block the approval", r.returncode != 0 and "km or miles" in r.stdout, r.stdout + r.stderr)
+bl.write_text(bl.read_text().replace("- Which units, km or miles?\n", ""))
+r = e.factory("backlog", "approve", "--github")
+items = [json.loads(p.read_text()) for p in sorted((e.project / ".factory/queue").glob("*.json"))]
+check("approve queues 4 stories with dependencies", r.returncode == 0 and [i["feature"] for i in items] == ["setup", "login", "reports", "profile"]
+      and items[3]["after"] == ["login"] and items[0]["epic"] == "E1", r.stdout + r.stderr + str(items))
+issues = json.loads((e.gh_dir / "created_issues.json").read_text())
+check("approve --github creates epic and story issues", len(issues) == 6 and sum("epic" in i["labels"] for i in issues) == 2
+      and sum("status:todo" in i["labels"] for i in issues) == 4, str(issues))
+r = e.factory("board")
+check("board before running: setup To do, the rest Blocked", "## To do (1)" in r.stdout and "## Blocked (3)" in r.stdout, r.stdout)
+r = e.factory("queue", "run", "--parallel", "2")
+heads = [p["head"] for p in json.loads((e.gh_dir / "prs.json").read_text())]
+check("dependency order respected", r.returncode == 0 and heads[0] == "feat/setup" and heads[-1] == "feat/profile"
+      and heads.index("feat/login") < heads.index("feat/profile"), r.stdout + str(heads))
+r = e.factory("board")
+check("board after running: 4 Done", "## Done (4)" in r.stdout, r.stdout)
+html_board = (e.project / ".factory/board.html").read_text()
+check("HTML kanban written with columns and stories", "In review" in html_board and "profile" in html_board and 'http-equiv="refresh"' in html_board)
+issues = json.loads((e.gh_dir / "created_issues.json").read_text())
+stories = [i for i in issues if "story" in i["labels"]]
+check("story issues moved to Done and closed", all(i["state"] == "closed" and "status:done" in i["labels"] and "status:todo" not in i["labels"] for i in stories), str(stories))
+e.cleanup()
+
+scenario("EE. trust gate with a backlog: dependents wait for your merge, then continue on their own")
+e = Env("ee", {"trust_gate": "on", "trust_min_deliveries": "99"})
+(e.project / "docs").mkdir(exist_ok=True)
+(e.project / "docs" / "brief.md").write_text("brief\n")
+e.factory("brief", "docs/brief.md")
+e.factory("backlog", "approve")
+r = e.factory("queue", "run", "--parallel", "2")
+check("only setup runs, the rest wait for it", "waiting" in r.stdout and len(json.loads((e.gh_dir / "prs.json").read_text())) == 1, r.stdout)
+r = e.factory("board")
+check("board: setup In review, 3 Blocked", "## In review (1)" in r.stdout and "## Blocked (3)" in r.stdout, r.stdout)
+url = json.loads((e.gh_dir / "prs.json").read_text())[0]["url"]
+subprocess.run([str(FAKES / "gh"), "pr", "merge", url], env=e.env, check=True, capture_output=True)
+r = e.factory("queue", "run", "--parallel", "2")
+heads = [p["head"] for p in json.loads((e.gh_dir / "prs.json").read_text())]
+check("after your merge, login and reports start, profile keeps waiting", sorted(heads[1:]) == ["feat/login", "feat/reports"], r.stdout + str(heads))
+r = e.factory("board")
+check("board: 1 Done, 2 In review, 1 Blocked", "## Done (1)" in r.stdout and "## In review (2)" in r.stdout and "## Blocked (1)" in r.stdout, r.stdout)
 e.cleanup()
 
 print(f"\n{len(passed)} passed, {len(failed)} failed")
