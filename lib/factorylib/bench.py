@@ -32,7 +32,8 @@ description =
 # reuse: each trial gets the delivery's approved plan, so only the implementation is measured.
 # fresh: the planner runs in every trial and is measured with it.
 plan = reuse
-trials = 1
+# Trials per task and configuration. Empty: bench_trials from factory.project.conf (default 1).
+trials =
 tasks =
 # One line per configuration. Any factory.project.conf key can be overridden; the rest stays as configured.
 # config: deepseek | runner_implement=pi | model_implement=deepseek-v4-flash
@@ -83,7 +84,7 @@ def load_suite_def(root, name):
     path = folder / "suite.conf"
     if not path.exists():
         raise FactoryError(f"no benchmark suite '{name}'. Create it with: factory bench new {name}")
-    suite = {"name": slugify(name), "dir": folder, "description": "", "plan": "reuse", "trials": "1",
+    suite = {"name": slugify(name), "dir": folder, "description": "", "plan": "reuse", "trials": None,
              "tasks": [], "configs": [], "reviewers": []}
     for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
@@ -109,12 +110,13 @@ def load_suite_def(root, name):
             raise FactoryError(f"{where}: expected 'key = value', 'config: ...' or 'reviewer: ...'")
     if suite["plan"] not in ("reuse", "fresh"):
         raise FactoryError(f"{path}: plan must be reuse or fresh, not '{suite['plan']}'")
-    try:
-        suite["trials"] = int(suite["trials"])
-    except ValueError:
-        raise FactoryError(f"{path}: trials must be a whole number")
-    if suite["trials"] < 1:
-        raise FactoryError(f"{path}: trials must be at least 1")
+    if suite["trials"] is not None:  # empty or missing: bench_trials from the project config
+        try:
+            suite["trials"] = int(suite["trials"]) if suite["trials"] else None
+        except ValueError:
+            raise FactoryError(f"{path}: trials must be a whole number")
+        if suite["trials"] is not None and suite["trials"] < 1:
+            raise FactoryError(f"{path}: trials must be at least 1")
     return suite
 
 
@@ -393,7 +395,7 @@ def run_trial(root, base_conf, suite, task, config, number, reviewers, score, qu
         stat = git("diff", "--shortstat", f"{task['base_sha']}...HEAD", cwd=path).stdout.strip()
         record.update(status=state.get("status"), note=state.get("note", ""), solved=solved, acceptance=own,
                       attempts=state.get("attempts", 0), diff=stat)
-        if reviewers and work.commits_ahead(path, task["base_sha"]) > (1 if record["plan"] == "reused" else 0):
+        if reviewers and work.commits_ahead(path, task["base_sha"]) > (1 if state.get("plan") else 0):
             record["reviews"] = run_reviews(root, base_conf, conf, state, reviewers, solved, quiet)
         if score:
             scores = measure.run_scorers(root, conf, state, state.get("status", ""), force=True, quiet=quiet)

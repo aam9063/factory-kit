@@ -806,6 +806,10 @@ before = {
     "dev": e.git("rev-parse", "dev", cwd=e.remote).stdout, "main": e.git("rev-parse", "main", cwd=e.remote).stdout,
     "local": e.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads").stdout, "gh": len(e.gh_calls()),
 }
+e.set_conf({"bench_trials": "2"})
+r = e.factory("bench", "run", "impl", "--dry-run")
+check("an empty trials line falls back to bench_trials", "x 2 = 8 trial(s)" in r.stdout, r.stdout + r.stderr)
+e.set_conf({"bench_trials": "1"})
 r = e.factory("bench", "run", "impl", "--dry-run")
 check("dry run prints the 4-trial matrix and runs nothing", r.returncode == 0 and "4 trial(s)" in r.stdout
       and not (e.tmp / "home" / ".factory" / "bench").exists(), r.stdout + r.stderr)
