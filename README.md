@@ -29,6 +29,7 @@ feature, on any runtime (Claude Code, Codex, OpenCode, Pi). This kit adds everyt
 - [From a brief to done: backlog and board](#from-a-brief-to-done-backlog-and-board)
 - [Parallel features and the shared board](#parallel-features-and-the-shared-board)
 - [How the factory gets better](#how-the-factory-gets-better)
+- [Benchmarks: which model for which role](#benchmarks-which-model-for-which-role)
 - [Where checks belong: the pyramid](#where-checks-belong-the-pyramid)
 - [Safety layers](#safety-layers)
 - [Install](#install-once-per-machine), [Quick use](#quick-use), [Updating the kit](#updating-the-kit)
@@ -396,6 +397,29 @@ flowchart LR
   scripts or setup. It never merges. Each run is written to an improvement log, so you can check that the pass rate
   of the scorer that triggered it goes up afterwards.
 
+## Benchmarks: which model for which role
+
+`factory bench` replays deliveries you already made under several configurations (for example DeepSeek V4 Flash vs
+Sonnet as implementer, GLM 5.3 Flash vs Haiku as reviewer) and compares them on your own tasks.
+
+- **A task** is a past delivery: its prompt, the commit it started from, its approved plan and its sealed acceptance
+  suite. `factory bench add` builds it from the delivery's records.
+- **A trial** runs one task under one configuration in its own worktree at that commit, through the same loop as a
+  delivery. It is solved when the gates and the sealed suite pass: a deterministic verdict, not an LLM judge.
+- **Reviewers** review every trial; their verdicts are compared with the sealed suite (agreement, false approvals,
+  false rejections).
+- **Nothing leaves a trial:** no push, PR, merge, board, lessons or project telemetry. Results go to
+  `~/.factory/bench/`, with a report per run.
+
+```bash
+factory bench candidates                       # deliveries that can become tasks
+factory bench new models && factory bench add models feat-a feat-b feat-c
+factory bench run models --dry-run             # trial matrix, budget, estimate
+factory bench run models                       # run and print the report
+```
+
+Details, file formats and how to read the report: `docs/10-benchmarks.md`.
+
 ## Where checks belong: the pyramid
 
 Instructions in prose are the most expensive way to steer agents: every conversation pays for them in tokens, and
@@ -510,6 +534,7 @@ factory improve --project           # ... or a PR on the project's own setup (ne
 factory import all                  # usage of Claude Code, Codex, OpenCode, Pi, Grok Build and Copilot, from local logs
 factory import all --init-prices    # model rates, to estimate API-equivalent cost
 factory import copilot --init-prices # model rates, to estimate Copilot AI Credits
+factory bench run models            # compare model configurations on past deliveries
 ```
 
 Read `docs/06-automation.md` before the first automated run, and `docs/07-measurement.md` for the feedback loop.
@@ -539,6 +564,7 @@ factory-kit/
 │   ├── backlog.py            brief to backlog, approval, kanban board, GitHub issue sync
 │   ├── queue.py              queue with dependencies, GitHub issue intake, autopilot
 │   ├── measure.py            telemetry, scorers, stats, trust gate, prose budget, improve
+│   ├── bench.py              benchmarks: replay past deliveries under several model configurations
 │   ├── agents.py             imports usage from Claude Code, Codex, OpenCode, Pi and Grok Build session logs
 │   └── copilot.py            imports GitHub Copilot OpenTelemetry files into the telemetry
 ├── runners.conf              how to call each agent CLI headless
@@ -556,7 +582,7 @@ factory-kit/
 ├── prompts/onboarding.md     prompt for an agent to fill in a project's config
 ├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
 ├── runtimes.yaml             which runtime and model you use for what
-├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (161 checks)
+├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (213 checks)
 ├── docs/                     step-by-step guides
 └── VERSION
 ```
@@ -575,4 +601,5 @@ factory-kit/
 | `docs/07-measurement.md` | Planning gate, red check, budgets, scorers, stats, trust gate, prose budget, verification, improve, agent and Copilot usage |
 | `docs/08-backlog-and-board.md` | From a brief to done: backlog, orchestrator and kanban board |
 | `docs/09-acceptance-and-automation.md` | Sealed acceptance checks, regression, lessons, conflicts, CI fixes, risky paths, plan approval |
+| `docs/10-benchmarks.md` | Benchmarks: compare implementer and reviewer models on your own past deliveries |
 | `docs/improvement-log.md` | What each self-improvement run changed and why |

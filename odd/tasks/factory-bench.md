@@ -1,6 +1,6 @@
 # factory-bench
 
-Status: plan, waiting for approval. Size: large. Risk: medium (touches the delivery pipeline, adds a new command).
+Status: done on feat/factory-bench, waiting for the user's review. Size: large. Risk: medium (touches the delivery pipeline, adds a new command).
 Target version: 0.10.0.
 
 Idea taken from Warp's Open Factory Spec (benchmarks: tasks pinned to commit SHAs, replayed under several model
@@ -54,7 +54,7 @@ DeepSeek V4 Flash vs Sonnet as implementer, GLM 5.3 Flash vs Haiku as reviewer.
 name = implementers
 description = DeepSeek V4 Flash vs Sonnet on small backend features
 plan = reuse
-trials = 1
+trials =
 tasks = add-csv-export, fix-login-redirect, paginate-orders
 config: deepseek | runner_implement=pi | model_implement=deepseek-v4-flash
 config: sonnet | runner_implement=claude | model_implement=claude-sonnet-5-5
@@ -86,28 +86,28 @@ factory bench report SUITE [--run STAMP]      # latest run by default
 
 ## Tasks
 
-- [ ] T1. Record the base SHA (S13). `create_feature` stores `base_sha`; `acceptance.prepare` writes it into the
+- [x] T1. Record the base SHA (S13). `create_feature` stores `base_sha`; `acceptance.prepare` writes it into the
   suite meta; `record_delivery` adds it to the `feature` record. Helper `recover_base_sha(root, feature)` for older
   merges. Smoke test: a delivery with fakes ends with `base_sha` in meta and telemetry.
-- [ ] T2. Definitions (S1 to S3, S14). Parser for `suite.conf` and task files with clear errors (unknown task,
+- [x] T2. Definitions (S1 to S3, S14). Parser for `suite.conf` and task files with clear errors (unknown task,
   duplicate config name, missing SHA, suite not found in the sealed store). `bench new`, `bench add`,
   `bench candidates`. `bench add` reads the prompt from the delivery's first implement prompt in `.factory/runs/`,
   the plan document from the merged branch. Smoke tests for parsing and for `add` from a fake delivery.
-- [ ] T3. Isolated trial runner (S4 to S8, S11). Bench mode flag in the feature state that switches off board
+- [x] T3. Isolated trial runner (S4 to S8, S11). Bench mode flag in the feature state that switches off board
   context, lessons, regression suites and shipping; a log sink so `log_run` writes to the bench results file. Config
   overlay per configuration. Budget check between trials. `bench run --dry-run` and `bench run`. Smoke tests with the
   fake runners: a solved trial, a failed trial, project `runs.jsonl` unchanged, no branch or worktree left behind,
   `dev` and `main` untouched.
-- [ ] T4. Reviewer leg (S9). Reuse `review_feature` against the trial's diff with each reviewer configuration; parse
+- [x] T4. Reviewer leg (S9). Reuse `review_feature` against the trial's diff with each reviewer configuration; parse
   the verdict; compute agreement. Add a `pi-review` runner template to `runners.conf` (today only `pi` exists and it
   can edit); a reviewer must not be able to change files, so if Pi has no read-only mode the trial reviews a copy of
   the diff in a throwaway checkout that is discarded. Smoke test with `fake_review.sh` approving a failed trial (one
   false approval).
-- [ ] T5. Report and scoring (S10, S12). `report.md`, `results.json`, `bench report`; `--score` runs scorers into the
+- [x] T5. Report and scoring (S10, S12). `report.md`, `results.json`, `bench report`; `--score` runs scorers into the
   bench store. Smoke test on a two-config, two-task fake run.
-- [ ] T6. Docs and release. `docs/10-benchmarks.md` (how to choose tasks, how many, cost, how to read the report,
+- [x] T6. Docs and release. `docs/10-benchmarks.md` (how to choose tasks, how many, cost, how to read the report,
   limits), README section and contents entry, new keys `bench_max_minutes` and `bench_trials` in
-  `template/factory.project.conf`, `docs/improvement-log.md`, VERSION 0.10.0.
+  `template/factory.project.conf`, VERSION 0.10.0. (`docs/improvement-log.md` left alone: `factory improve` owns it.)
 
 Each task is one commit (about 400 changed lines at most), tests first, on a feature branch; `main` is never touched.
 
@@ -133,3 +133,14 @@ Each task is one commit (about 400 changed lines at most), tests first, on a fea
 
 - L1. User request (2026-12-17): after reviewing warpdotdev/open-factory-spec, "ok dale con lo que propones":
   plan `factory bench` before writing code.
+- L2. User approved the plan ("dale"). Work on branch feat/factory-bench, local commits only, no push.
+- L3. T1: create_feature, the sealed suite meta and the feature record store base_sha. Evidence: smoke KK.
+- L4. T2: bench candidates, new, add; base SHA recovered from the merge commit for older deliveries; plan SHA is the
+  last plan-only commit. Evidence: smoke LL.
+- L5. T3 and T4 in one commit (the reviewer leg shares the trial runner): bench mode via a sink folder for telemetry,
+  states and run logs; a SHA is its own base; the sealed suite is found by name, merged suites allowed in bench mode;
+  no lessons recorded. Reviewer changes are undone and counted. pi-review uses Pi's documented read-only mode
+  (--tools read,grep,find,ls), checked in Pi's docs, not against an installed Pi. Evidence: smoke MM, including
+  untouched project and central telemetry, lessons, states, branches, worktrees, remote dev and main, gh.
+- L6. T5: report per implementer, reviewer and task, --score into the bench store. Evidence: smoke NN.
+- L7. T6: docs/10-benchmarks.md, README, config template keys, docs/04 and docs/05, VERSION 0.10.0.

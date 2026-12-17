@@ -29,3 +29,10 @@ Also: the kit (`bin/factory`) was tested locally with a new and an existing proj
   `FACTORY_USAGE: cost=... tokens=...`.
 - How much quota scorers use on a subscription. Start with `sampling_rate` at 100, check `factory stats`, lower it if needed.
 - Whether the red check is fast enough with your test runner. Set `test_red_cmd` to run only `{files}`.
+
+## Added in 0.10.0
+
+- Whether `pi -p ... --tools read,grep,find,ls` keeps Pi read-only in print mode on your version, as its docs say.
+  The `pi-review` runner depends on it; the bench undoes reviewer changes anyway, normal reviews do not.
+- The exact model names NaN exposes for GLM 5.3 Flash and DeepSeek V4 Flash (NaN's docs or Pi's model selector).
+- How long a real benchmark trial takes and costs per configuration. Start with `--dry-run` and one trial per cell.
