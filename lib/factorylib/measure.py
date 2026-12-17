@@ -147,8 +147,7 @@ def score_one(root, conf, state, status, name, force=False, quiet=False):
     label_stamp = stamp()
     prompt_file = folder / f"{label_stamp}-score-{scorer['name']}.prompt.md"
     prompt_file.write_text(compose_score_prompt(scorer, root, state, status))
-    runner = cv(conf, "runner_score")
-    model = cv(conf, "model_score")
+    runner, model, _ = work.resolve(root, conf, "score")
     command = work.build_command(root, conf, runner, model, prompt_file)
     timeout = min(int(cv(conf, "timeout")), 900)
     code, output, seconds, _ = work.run_logged(command, root, folder / f"{label_stamp}-score-{scorer['name']}.md", timeout, True)

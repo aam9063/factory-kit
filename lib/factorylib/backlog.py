@@ -218,8 +218,7 @@ def cmd_brief(args):
     prompt_file = folder / f"{label}-brief.prompt.md"
     rel = brief.relative_to(root) if brief.is_relative_to(root) else brief
     prompt_file.write_text(BRIEF_PROMPT.format(brief=rel, backlog=BACKLOG_FILE))
-    runner = args.runner or cv(conf, "runner_implement")
-    model = args.model or cv(conf, "model_plan") or cv(conf, "model_implement")
+    runner, model, _ = work.resolve(root, conf, "orchestrate", args.runner, args.model)
     target.parent.mkdir(parents=True, exist_ok=True)
     command = work.build_command(root, conf, runner, model, prompt_file)
     say(f"brief: the planner ('{runner}'{', ' + model if model else ''}) is writing {BACKLOG_FILE}", False)

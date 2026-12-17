@@ -325,8 +325,7 @@ def run_reviews(root, base_conf, trial_conf, state, reviewers, solved, quiet):
     reviews = []
     for name, overrides in reviewers:
         conf = effective_conf(base_conf, overrides)
-        review = work.review_feature(root, conf, state, state["base"], results, runner=cv(conf, "runner_review"),
-                                     model=cv(conf, "model_review"), quiet=quiet)
+        review = work.review_feature(root, conf, state, state["base"], results, quiet=quiet)
         tampered = git("rev-parse", "HEAD", cwd=worktree).stdout.strip() != head or work.is_dirty(worktree)
         if tampered:
             git("reset", "-q", "--hard", head, cwd=worktree)
@@ -334,7 +333,8 @@ def run_reviews(root, base_conf, trial_conf, state, reviewers, solved, quiet):
         verdict = review["verdict"]
         row = ([r for r in trial_rows(root, state["name"]) if r.get("kind") == "review"] or [{}])[-1]
         reviews.append({
-            "reviewer": name, "verdict": verdict, "tampered": tampered,
+            "reviewer": name, "runner": review.get("runner"), "model": review.get("model"), "verdict": verdict,
+            "tampered": tampered,
             "agree": ((verdict == "PASS") == solved) if verdict in ("PASS", "FAIL") else None,
             "minutes": round((row.get("seconds") or 0) / 60, 2), "cost": row.get("cost"), "tokens": row.get("tokens"),
         })

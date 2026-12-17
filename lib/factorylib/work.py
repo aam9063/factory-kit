@@ -15,9 +15,9 @@ from pathlib import Path
 from . import acceptance, board, lessons
 from .common import (
     FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, parse_usage, read_conf,
-    read_jsonl, run, run_dir, runs_log, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
+    read_flat, read_jsonl, run, run_dir, runs_log, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
 )
-from .scaffold import load_runners
+from .scaffold import KIT, load_runners
 
 MAX_DIFF = 200_000
 BASE_ALLOWED = [
@@ -219,6 +219,67 @@ def disallowed_tools(conf, root=None):
     return tools
 
 
+# role: (runner key, model key, role it falls back to when its own runner key is empty)
+ROLES = {
+    "plan": ("runner_plan", "model_plan", "implement"),
+    "orchestrate": ("runner_orchestrate", "model_orchestrate", "plan"),
+    "implement": ("runner_implement", "model_implement", None),
+    "fix": ("runner_fix", "model_fix", "implement"),
+    "acceptance": ("runner_acceptance", "model_acceptance", "implement"),
+    "review": ("runner_review", "model_review", None),
+    "review_high": ("runner_review", "model_review_high", "review"),
+    "verify": ("runner_verify", "model_verify", None),
+    "score": ("runner_score", "model_score", None),
+}
+
+
+def kit_models(root):
+    models = {}
+    for path in (KIT / "models.conf", Path.home() / ".factory" / "models.conf", Path(root) / ".factory" / "models.conf"):
+        models.update(read_flat(path))
+    return models
+
+
+def runner_tool(root, runner):
+    """The binary a runner calls (claude, pi, codex...), skipping VAR=value prefixes."""
+    template = load_runners(root).get(runner, "")
+    for token in template.split():
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+            name = Path(token.strip("\"'")).name
+            return name[:-4] if name.lower().endswith(".exe") else name
+    return ""
+
+
+def resolve(root, conf, role, runner=None, model=None, base=None):
+    """(runner, model, source) for a role.
+
+    The model comes from, in order: what this call was given (a CLI flag or a queue item), model_<role> in
+    factory.project.conf ('default' means the tool's own default, on purpose), models.conf for the role and the
+    runner's tool, the fallback role's model when both use the same runner, and finally nothing (the tool's
+    default). A model is never borrowed from a role that runs another tool, so a Claude planner cannot receive
+    the model name of a Pi implementer. base = (runner, model) given to the fallback role (a feature's --runner).
+    """
+    runner_key, model_key, fallback = ROLES[role]
+    parent = None
+    if fallback:
+        given_runner, given_model = base or (None, None)
+        parent = resolve(root, conf, fallback, given_runner, given_model)
+    chosen = runner or cv(conf, runner_key) or (parent[0] if parent else "")
+    if model:
+        return chosen, ("" if model == "default" else model), "given"
+    value = conf.get(model_key, "").strip()
+    if value == "default":
+        return chosen, "", "tool default"
+    if value:
+        return chosen, value, "project"
+    kit = kit_models(root).get(f"{role}.{runner_tool(root, chosen)}", "")
+    if kit:
+        return chosen, kit, "kit"
+    if parent and parent[0] == chosen and parent[1]:
+        return chosen, parent[1], f"as {fallback}"
+    return chosen, "", "tool default"
+
+
 def build_command(root, conf, runner, model, prompt_file):
     runners = load_runners(root)
     if runner not in runners:
@@ -313,8 +374,10 @@ the evidence for each spec in its Log. If the plan turns out to be wrong, stop a
 
 
 def implement(root, conf, state, task, feedback="", runner=None, model=None, timeout=None, quiet=False):
-    runner = runner or cv(conf, "runner_implement")
-    model = model if model is not None else cv(conf, "model_implement")
+    if state.get("feedback_source") in ("conflict", "ci"):
+        runner, model, _ = resolve(root, conf, "fix", base=(runner, model))
+    else:
+        runner, model, _ = resolve(root, conf, "implement", runner, model)
     timeout = int(timeout or cv(conf, "timeout"))
     worktree = Path(state["worktree"])
     folder = run_dir(root, state["name"])
@@ -376,8 +439,7 @@ data migrations or deletion, public API contracts, security, infrastructure, or 
 
 
 def plan_feature(root, conf, state, task, quiet=False):
-    runner = cv(conf, "runner_implement")
-    model = cv(conf, "model_plan") or cv(conf, "model_implement")
+    runner, model, _ = resolve(root, conf, "plan")
     worktree = Path(state["worktree"])
     folder = run_dir(root, state["name"])
     label = stamp()
@@ -523,7 +585,7 @@ def verify_feature(root, conf, state, task, quiet=False):
         branch=state["branch"], base=state["base"], task=task.strip()[:4000],
         files="\n".join(f"- {f}" for f in files[:60]) or "(none)",
         start=cv(conf, "verify_start") or "Not configured. Use the project's README and package scripts to find out."))
-    runner, model = cv(conf, "runner_verify"), cv(conf, "model_verify")
+    runner, model, _ = resolve(root, conf, "verify")
     command = build_command(root, conf, runner, model, prompt_file)
     say(f"  [{state['name']}] verify with agent '{runner}'", quiet)
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-verify.md", timeout, quiet)
@@ -721,9 +783,7 @@ def compose_review_prompt(state, bref, results):
 
 
 def review_feature(root, conf, state, bref, results, high=False, runner=None, model=None, quiet=False):
-    runner = runner or cv(conf, "runner_review")
-    if model is None:
-        model = (cv(conf, "model_review_high") or cv(conf, "model_review")) if high else cv(conf, "model_review")
+    runner, model, _ = resolve(root, conf, "review_high" if high else "review", runner, model)
     worktree = Path(state["worktree"])
     folder = run_dir(root, state["name"])
     label = stamp()
@@ -1178,7 +1238,7 @@ def review_plan(root, conf, state, task, quiet=False):
     label = stamp()
     prompt_file = folder / f"{label}-plan-review.prompt.md"
     prompt_file.write_text(PLAN_REVIEW_PROMPT + f"\n## Task\n\n{task.strip()[:8000]}\n\n## Plan\n\n{doc.read_text()[:30000]}\n")
-    runner, model = cv(conf, "runner_review"), cv(conf, "model_review")
+    runner, model, _ = resolve(root, conf, "review")
     say(f"  [{state['name']}] plan review with runner '{runner}'", quiet)
     code, output, seconds, _ = run_logged(build_command(root, conf, runner, model, prompt_file), worktree,
                                           folder / f"{label}-plan-review.md", int(cv(conf, "timeout")), True)
@@ -1218,7 +1278,8 @@ def record_delivery(root, conf, name, outcome, start, quiet=False):
         pass
     try:
         from .measure import run_scorers
-        run_scorers(root, conf, state, outcome["status"], quiet=quiet)
+        if implements:  # nothing was built (planning failed, setup failed): nothing to grade
+            run_scorers(root, conf, state, outcome["status"], quiet=quiet)
     except Exception as error:  # scoring is advisory
         say(f"  [{name}] scoring skipped: {type(error).__name__}: {error}", quiet)
 

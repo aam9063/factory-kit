@@ -187,8 +187,7 @@ def prepare(root, conf, state, task, quiet=False):
         prompt_file = folder / f"{label}-acceptance.prompt.md"
         prompt_file.write_text(AUTHOR_PROMPT.format(task=task.strip(), folder=folder_name(name), contract=CONTRACT_FILE,
                                                     command=probe_cmd.replace("'{files}'", "{files}")))
-        runner = cv(conf, "runner_acceptance") or cv(conf, "runner_implement")
-        model = cv(conf, "model_acceptance")
+        runner, model, _ = work.resolve(root, conf, "acceptance")
         say(f"  [{name}] acceptance author with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
         code, output, seconds, timed_out = work.run_logged(work.build_command(root, conf, runner, model, prompt_file),
                                                            scratch, folder / f"{label}-acceptance.log",

@@ -62,6 +62,13 @@ DEFAULTS = {
     # planning stage: off | auto | always
     "plan": "off",
     "model_plan": "",
+    # who plans each feature and who turns a brief into a backlog (model: models.conf when empty)
+    "runner_plan": "claude",
+    "runner_orchestrate": "claude",
+    "model_orchestrate": "",
+    # conflict and red-CI fixes; empty runner: the implementer's
+    "runner_fix": "",
+    "model_fix": "",
     # tests must fail on the base code
     "test_red": "off",
     "test_red_cmd": "",

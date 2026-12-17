@@ -53,7 +53,8 @@ class Env:
         conf = {
             "name": "demo", "integration_branch": "dev",
             "test": 'grep -q good "$(basename "$PWD")".txt || test "$(basename "$PWD")" = proj',
-            "gates": "test", "runner_implement": "fake", "runner_review": "fake-review", "max_attempts": "3",
+            "gates": "test", "runner_implement": "fake", "runner_plan": "fake", "runner_orchestrate": "fake",
+            "runner_review": "fake-review", "max_attempts": "3",
             "ci_wait": "on", "runner_score": "fake-score", "trust_gate": "off",
             "acceptance_cmd": 'for f in {files}; do sh "$f" || exit 1; done',
         }
@@ -891,6 +892,70 @@ check("report shows the scorer columns", "efficiency" in r.stdout and "0.80" in 
 check("scoring stays out of project telemetry", len(e.runs()) == runs_before)
 r = e.factory("bench", "report", "nosuite")
 check("report on an unknown suite fails clearly", r.returncode != 0 and "nosuite" in r.stderr, r.stderr)
+e.cleanup()
+
+scenario("OO. model routing: every role gets its own model, never the Claude CLI default by accident")
+e = Env("oo", {"runner_implement": "fake", "model_implement": "deepseek-v4-flash", "runner_plan": "claude",
+               "runner_orchestrate": "claude", "runner_review": "claude-review", "runner_score": "claude-review",
+               "plan": "auto", "scoring": "on"})
+claude_log = e.tmp / "claude-calls.log"
+cenv = {"PATH": f"{FAKES}/claude-bin:{e.env['PATH']}", "FAKE_CLAUDE_LOG": str(claude_log)}
+
+
+def role_table(stdout):
+    found = {}
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] in ("plan", "orchestrate", "implement", "fix", "acceptance", "review",
+                                            "review_high", "verify", "score"):
+            found[parts[0]] = (parts[1], parts[2], " ".join(parts[3:]))
+    return found
+
+
+r = e.factory("runners", env=cenv)
+roles = role_table(r.stdout)
+check("runners shows the resolved model of every role", len(roles) == 9, r.stdout)
+check("plan: Claude with Opus (kit default), not the implementer's model", roles.get("plan", ())[:2] == ("claude", "claude-opus-5-5"), str(roles))
+check("implement: the project's runner and model", roles.get("implement", ())[:3] == ("fake", "deepseek-v4-flash", "project"), str(roles))
+check("review: Haiku, high-risk review: Sonnet", roles.get("review", ())[1:2] == ("claude-haiku-5-5",)
+      and roles.get("review_high", ())[1:2] == ("claude-sonnet-5-5",), str(roles))
+check("score and verify: Haiku", roles.get("score", ())[1:2] == ("claude-haiku-5-5",) and roles.get("verify", ())[1:2] == ("claude-haiku-5-5",), str(roles))
+check("fix and acceptance follow the implementer's runner and model", roles.get("fix", ())[:2] == ("fake", "deepseek-v4-flash")
+      and roles.get("acceptance", ())[:2] == ("fake", "deepseek-v4-flash"), str(roles))
+r = e.factory("go", "alpha", "--prompt", "add alpha", "--quiet", env=cenv)
+check("delivery with Claude planner, reviewer and scorer exits 0", r.returncode == 0, r.stdout + r.stderr)
+calls = claude_log.read_text().split("\n") if claude_log.exists() else []
+check("the Claude CLI was never left on its default model", calls and not any("cli-default" in c for c in calls), str(calls))
+check("Claude calls: plan on Opus, review and scores on Haiku",
+      "plan claude-opus-5-5" in calls and "review claude-haiku-5-5" in calls and "score claude-haiku-5-5" in calls, str(calls))
+by_kind = {}
+for x in e.runs():
+    by_kind.setdefault(x["kind"], set()).add((x.get("runner"), x.get("model")))
+check("telemetry records the model each role really used",
+      by_kind.get("plan") == {("claude", "claude-opus-5-5")} and by_kind.get("implement") == {("fake", "deepseek-v4-flash")}
+      and by_kind.get("review") == {("claude-review", "claude-haiku-5-5")} and by_kind.get("score") == {("claude-review", "claude-haiku-5-5")},
+      str(by_kind))
+e.set_conf({"model_review": "default", "runner_fix": "claude"})
+(e.project / ".factory" / "models.conf").write_text("review_high.claude = claude-opus-5-5\nplan.claude =\n")
+r = e.factory("runners", env=cenv)
+roles = role_table(r.stdout)
+check("model_review = default means the tool's own default, on purpose", roles.get("review", ())[1:] == ("(cli", "default) tool default")
+      or roles.get("review", ())[2] == "tool default", str(roles))
+check("a project models.conf overrides the kit", roles.get("review_high", ())[1] == "claude-opus-5-5", str(roles))
+check("a Claude planner never inherits a non-Claude implementer model", roles.get("plan", ())[1] != "deepseek-v4-flash", str(roles))
+check("runner_fix = claude: quick fixes on Haiku", roles.get("fix", ())[:2] == ("claude", "claude-haiku-5-5"), str(roles))
+r = e.factory("check", str(e.project), env=cenv)
+check("check warns when a Claude role runs on the CLI default", "review runs claude on the CLI's default model" in r.stdout, r.stdout)
+check("check warns for the planner left without a model too", "plan runs claude on the CLI's default model" in r.stdout, r.stdout)
+
+scenario("PP. no scoring for a delivery that never implemented anything")
+e = Env("pp", {"plan": "auto", "runner_plan": "nope-planner", "scoring": "on"})
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write("nope-planner = sh -c 'exit 1' {prompt_file}\n")
+r = e.factory("go", "beta", "--prompt", "add beta", "--quiet")
+kinds = [x["kind"] for x in e.runs()]
+check("planning failed", r.returncode != 0 and "plan" in kinds, r.stdout + r.stderr)
+check("no scorer ran on it", "score" not in kinds, str(kinds))
 e.cleanup()
 
 print(f"\n{len(passed)} passed, {len(failed)} failed")

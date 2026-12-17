@@ -427,6 +427,11 @@ def cmd_check(args):
         warn("verify_agent = on but verify_start is empty: the verifier has to guess how to run the app")
     if is_on(conf, "test_red") and not (cv(conf, "test_red_cmd") or conf.get("test")):
         warn("test_red = on but there is no test or test_red_cmd command")
+    for role in default_model_roles(project, conf):
+        warn(f"{role} runs claude on the CLI's default model (Opus): set model_{role} or a {role}.claude line in "
+             "models.conf. See: factory runners")
+    if cv(conf, "plan") != "off":
+        keys.append("runner_plan")
     for key in keys:
         name = cv(conf, key)
         template = runners.get(name)
@@ -467,6 +472,34 @@ def load_runners(project):
     return runners
 
 
+def role_table(root, conf):
+    """Which runner and model each role will use, and where the model comes from."""
+    from .work import ROLES, resolve
+    lines = ["Who does each role (source: project = factory.project.conf, kit = models.conf,",
+             "as <role> = same runner as that role, tool default = the CLI's own default):", "",
+             f"  {'role':<13} {'runner':<16} {'model':<24} source"]
+    for role in ROLES:
+        runner, model, source = resolve(root, conf, role)
+        lines.append(f"  {role:<13} {runner or '-':<16} {model or '-':<24} {source}")
+    return "\n".join(lines)
+
+
+def default_model_roles(root, conf):
+    """Roles that would call the Claude CLI without a model: it would pick its own default (Opus)."""
+    from .work import ROLES, resolve, runner_tool
+    roles = [r for r in ROLES if r not in ("orchestrate", "fix", "acceptance", "verify", "review_high")]
+    if is_on(conf, "verify_agent"):
+        roles.append("verify")
+    if cv(conf, "acceptance") != "off":
+        roles.append("acceptance")
+    found = []
+    for role in roles:
+        runner, model, _ = resolve(root, conf, role)
+        if not model and runner_tool(root, runner) == "claude":
+            found.append(role)
+    return found
+
+
 def cmd_runners(args):
     root = main_root(args.project)
     conf = read_conf(root)
@@ -477,8 +510,8 @@ def cmd_runners(args):
         status = "found" if has(binary) else "NOT on PATH"
         print(f"[{name}]  {binary}: {status}")
         print(f"    {template}")
-    print(f"\nimplement: {cv(conf, 'runner_implement')} (model: {cv(conf, 'model_implement') or 'default'})")
-    print(f"review:    {cv(conf, 'runner_review')} (model: {cv(conf, 'model_review') or 'default'}, high risk: {cv(conf, 'model_review_high') or 'same'})")
+    print()
+    print(role_table(root, conf))
     print("\nThe flags above are best guesses. Compare each with `<tool> --help` and edit runners in")
     print("~/.factory/runners.conf or <project>/.factory/runners.conf.")
 
