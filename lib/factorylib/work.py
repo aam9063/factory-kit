@@ -52,6 +52,52 @@ def is_dirty(cwd):
     return bool(git("status", "--porcelain", cwd=cwd).stdout.strip())
 
 
+def dirty_files(cwd):
+    """Paths with uncommitted changes, tracked or untracked (ignored files excluded)."""
+    rows = git("status", "--porcelain", "--untracked-files=all", cwd=cwd).stdout.splitlines()
+    return [r[3:].split(" -> ")[-1].strip('"') for r in rows if len(r) > 3]
+
+
+def run_setup(conf, worktree, name, quiet=False):
+    """Run the setup command in a fresh worktree. Returns (result or None, note).
+
+    A setup must not change tracked files: npm install, for example, can rewrite package-lock.json, and the agents
+    would then start on a dirty tree. Tracked files it changed are restored, with a warning (npm ci avoids it)."""
+    setup_cmd = cv(conf, "setup")
+    if not setup_cmd:
+        return None, ""
+    res = run(setup_cmd, cwd=worktree)
+    if res.returncode != 0:
+        return res, ""
+    changed = git("diff", "--name-only", cwd=worktree).stdout.split()
+    untracked = [f for f in dirty_files(worktree) if f not in changed]
+    note = ""
+    if changed:
+        git("checkout", "--", *changed, cwd=worktree)
+        note = (f"setup ({setup_cmd}) changed tracked files ({', '.join(changed[:5])}); they were restored so the work "
+                f"starts on a clean tree. Use a setup that leaves tracked files alone (npm ci instead of npm install).")
+    if untracked:
+        note += (" " if note else "") + (f"setup created files git does not ignore ({', '.join(untracked[:5])}); add "
+                                         f"them to .gitignore, or the agents may commit them.")
+    if note:
+        say(f"  [{name}] WARNING: {note}", False)
+    return res, note
+
+
+def worktree_problem(state):
+    """Why the feature worktree cannot take an implement attempt, or ''. Checked before spending agent time."""
+    worktree = Path(state["worktree"])
+    if not worktree.exists():
+        return f"the worktree folder is gone ({worktree})"
+    top = git("rev-parse", "--show-toplevel", cwd=worktree)
+    if top.returncode != 0:
+        return "the folder is no longer a git worktree: " + (top.stderr.strip() or "git rev-parse failed")
+    head = git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=worktree).stdout.strip()
+    if head != state["branch"]:
+        return f"HEAD is on {head or 'a detached commit'}, not on {state['branch']}"
+    return ""
+
+
 def base_ref(root, conf, base):
     """The freshest ref for the base branch: the remote-tracking one when it is ahead of the local one.
 
@@ -111,11 +157,11 @@ def create_feature(root, conf, name, base=None, setup=True, lock=None, title=Non
                 result = git("worktree", "add", str(worktree), branch, cwd=root)
             if result.returncode != 0:
                 raise FactoryError(f"could not create worktree: {result.stderr.strip()}")
-    setup_cmd = cv(conf, "setup")
-    if setup and setup_cmd:
-        res = run(setup_cmd, cwd=worktree)
-        if res.returncode != 0:
-            raise FactoryError(f"setup failed in worktree ({setup_cmd}):\n{tail(res.stdout + res.stderr, 15)}")
+    res, setup_note = run_setup(conf, worktree, slug) if setup else (None, "")
+    if res is not None and res.returncode != 0:
+        raise FactoryError(f"setup failed in worktree ({cv(conf, 'setup')}):\n{tail(res.stdout + res.stderr, 15)}")
+    if setup_note:
+        log_run(root, {"kind": "setup", "feature": slug, "note": setup_note[:500]})
     state = {
         "name": slug, "title": title or name, "branch": branch, "base": base, "worktree": str(worktree),
         "status": "created", "created": now(), "task": task or "", "issue": issue, "pr_url": None,
@@ -461,11 +507,26 @@ def plan_feature(root, conf, state, task, quiet=False):
     size = (re.findall(r"^\s*PLAN_SIZE:\s*(small|medium|large)\b", text, re.M | re.I) or ["large"])[-1].lower()
     risk = (re.findall(r"^\s*PLAN_RISK:\s*(low|high)\b", text, re.M | re.I) or ["high"])[-1].lower()
     doc = f"odd/tasks/{state['name']}.md"
-    ok = code == 0 and (worktree / doc).exists() and not is_dirty(worktree)
+    why = ""
+    if timed_out:
+        why = "the planner timed out"
+    elif code:
+        why = f"the planner exited {code}"
+    elif not (worktree / doc).exists():
+        why = f"the planner did not write {doc}"
+    elif git("ls-files", "--error-unmatch", doc, cwd=worktree).returncode != 0 or \
+            git("status", "--porcelain", "--", doc, cwd=worktree).stdout.strip():
+        why = f"{doc} was written but not committed"
+    leftovers = [f for f in dirty_files(worktree) if f != doc] if not why else []
+    if leftovers:  # a planner only writes the plan: anything else is discarded, not a reason to fail
+        git("checkout", "--", ".", cwd=worktree)
+        git("clean", "-fdq", cwd=worktree)
+        say(f"  [{state['name']}] the planner left changes outside the plan ({', '.join(leftovers[:5])}); discarded", False)
+    ok = not why
     log_run(root, {"kind": "plan", "feature": state["name"], "runner": runner, "model": model, "rc": code,
-                   "seconds": seconds, "size": size, "risk": risk, "ok": ok, "cost": cost, "tokens": tokens})
+                   "seconds": seconds, "size": size, "risk": risk, "ok": ok, "cost": cost, "tokens": tokens,
+                   "why": why or None, "discarded": leftovers or None})
     if not ok:
-        why = "timed out" if timed_out else ("runner failed" if code else f"{doc} missing or not committed")
         return {"ok": False, "reason": why}
     return {"ok": True, "size": size, "risk": risk, "doc": doc}
 
@@ -667,6 +728,17 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
         over = budget_problem(root, conf, state)
         if over:
             state.update(status="over-budget", note=over)
+            save_state(root, state["name"], state)
+            return False
+        broken = worktree_problem(state)
+        if broken:  # try git's own repair once, then stop before an agent spends an attempt on it
+            git("worktree", "repair", str(worktree), cwd=root)
+            broken = worktree_problem(state)
+            if not broken and cv(conf, "setup"):
+                run_setup(conf, worktree, state["name"], quiet)
+        if broken:
+            state.update(status="worktree-broken", note=f"{broken}. No agent attempt was spent. Fix it, or start "
+                                                        f"again with: factory abort {state['name']} and factory go {state['name']}")
             save_state(root, state["name"], state)
             return False
         state["status"] = "implementing"
@@ -1347,7 +1419,8 @@ def cmd_review(args):
 
 
 EXIT_OK = {"merged", "pr-open", "ready"}
-EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked", "plan-review", "over-budget", "acceptance-failed"}
+EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked", "plan-review", "over-budget", "acceptance-failed",
+              "worktree-broken"}
 
 
 def report(outcome):

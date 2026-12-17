@@ -994,6 +994,43 @@ check("once the runner works, go resumes and writes the suite", r.returncode == 
       and json.loads((acc_store(e) / "qon" / "meta.json").read_text())["status"] in ("active", "merged"), r.stdout + r.stderr)
 e.cleanup()
 
+scenario("RR. setup that touches tracked files, precise planning errors, broken worktrees cost no attempt")
+e = Env("rr", {"plan": "auto", "setup": "echo '<!-- touched by setup -->' >> AGENTS.md"})
+r = e.factory("go", "rsetup", "--prompt", "add rsetup")
+check("a setup that rewrites a tracked file does not fail planning", r.returncode == 0, r.stdout[-1200:] + r.stderr)
+check("it is restored with a warning that names the file", "WARNING: setup" in r.stdout and "AGENTS.md" in r.stdout
+      and "npm ci" in r.stdout, r.stdout[:1500])
+check("the touched file never reaches the remote", "touched by setup" not in e.git("show", "dev:AGENTS.md", cwd=e.remote).stdout)
+check("telemetry records the restore", any(x["kind"] == "setup" and x["feature"] == "rsetup" for x in e.runs()))
+e.set_conf({"setup": ""})
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write("plan-nocommit = sh -c 'mkdir -p odd/tasks; echo plan > odd/tasks/$(basename $PWD).md; "
+                 "echo PLAN_SIZE: small; echo PLAN_RISK: low' {prompt_file}\n"
+                 "plan-none = sh -c 'echo nothing' {prompt_file}\n"
+                 f"plan-junk = sh -c 'sh {FAKES}/fake_impl.sh \"$1\"; echo junk > junk.txt' sh {{prompt_file}}\n")
+e.set_conf({"runner_plan": "plan-nocommit"})
+r = e.factory("go", "rnocommit", "--prompt", "add rnocommit", "--quiet")
+check("planning error says the plan was not committed", r.returncode != 0 and "was written but not committed"
+      in e.feature_state("rnocommit")["note"], e.feature_state("rnocommit").get("note"))
+e.set_conf({"runner_plan": "plan-none"})
+r = e.factory("go", "rnone", "--prompt", "add rnone", "--quiet")
+check("planning error says the plan was never written", "did not write odd/tasks/rnone.md" in e.feature_state("rnone")["note"],
+      e.feature_state("rnone").get("note"))
+e.set_conf({"runner_plan": "plan-junk"})
+r = e.factory("go", "rjunk", "--prompt", "add rjunk", "--quiet")
+check("leftovers outside the plan are discarded, the delivery goes on", r.returncode == 0
+      and "junk.txt" not in e.remote_files("dev"), r.stdout + r.stderr)
+e.set_conf({"runner_plan": "fake", "plan": "off"})
+r = e.factory("feature", "rbroken")
+wt = Path(e.feature_state("rbroken")["worktree"])
+e.git("checkout", "-q", "--detach", cwd=wt)
+before = len([x for x in e.runs() if x["kind"] == "implement"])
+r = e.factory("run", "rbroken", "--prompt", "add rbroken", "--quiet")
+state = e.feature_state("rbroken")
+check("a broken worktree stops before the agent runs", r.returncode != 0 and state["status"] == "worktree-broken"
+      and "detached" in state["note"] and len([x for x in e.runs() if x["kind"] == "implement"]) == before, str(state))
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))

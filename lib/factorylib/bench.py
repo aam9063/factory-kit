@@ -358,12 +358,10 @@ def run_trial(root, base_conf, suite, task, config, number, reviewers, score, qu
         record["note"] = "could not create the trial worktree: " + added.stderr.strip()
         return record
     try:
-        setup = cv(conf, "setup")
-        if setup:
-            res = run(setup, cwd=path)
-            if res.returncode != 0:
-                record["note"] = f"setup failed ({setup}): " + tail(res.stdout + res.stderr, 5)
-                return record
+        res, _ = work.run_setup(conf, path, name, quiet)
+        if res is not None and res.returncode != 0:
+            record["note"] = f"setup failed ({cv(conf, 'setup')}): " + tail(res.stdout + res.stderr, 5)
+            return record
         state = {
             "name": name, "title": task.get("title") or task["slug"], "branch": branch, "base": task["base_sha"],
             "base_sha": task["base_sha"], "worktree": str(path), "status": "created", "created": now(),
