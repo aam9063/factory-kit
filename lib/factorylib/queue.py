@@ -74,6 +74,7 @@ def run_queue(root, conf, parallel=1, limit=None, quiet=True):
         return []
     lock = threading.Lock()
     results, running, started = [], {}, 0
+    down = {}  # a runner out of quota fails every item the same way: stop starting new ones
 
     def worker(item):
         print(f"start   {item['id']}", flush=True)
@@ -87,6 +88,8 @@ def run_queue(root, conf, parallel=1, limit=None, quiet=True):
         except Exception as error:  # keep one bad item from killing the whole queue
             outcome = {"status": "error", "message": f"{type(error).__name__}: {error}", "pr_url": None}
         status = outcome["status"]
+        if status == "runner-unavailable":
+            down["why"] = outcome.get("message", "")
         item["status"] = "done" if status in work.EXIT_OK else ("blocked" if status in work.EXIT_HUMAN else "failed")
         item["result"] = status + (f" {outcome['pr_url']}" if outcome.get("pr_url") else "")
         item["message"] = (outcome.get("message") or "")[:1500]
@@ -98,6 +101,9 @@ def run_queue(root, conf, parallel=1, limit=None, quiet=True):
     with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
         while True:
             can_start = not stop_requested(root) and (limit is None or started < limit)
+            if can_start and down:
+                print(f"stop    a runner is unavailable, no new items start: {down['why'][:300]}", flush=True)
+                can_start = False
             if can_start:
                 over = work.budget_problem(root, conf)
                 if over:

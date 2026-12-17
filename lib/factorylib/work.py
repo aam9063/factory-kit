@@ -15,7 +15,7 @@ from pathlib import Path
 from . import acceptance, board, lessons
 from .common import (
     FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, parse_usage, read_conf,
-    TEXT, WINDOWS, read_flat, read_jsonl, run, run_dir, runs_log, save_state, shell_command, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
+    TEXT, WINDOWS, read_flat, unavailable, read_jsonl, run, run_dir, runs_log, save_state, shell_command, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
 )
 from .scaffold import KIT, load_runners
 
@@ -457,7 +457,9 @@ def implement(root, conf, state, task, feedback="", runner=None, model=None, tim
         "kind": "implement", "feature": state["name"], "runner": runner, "model": model, "rc": code,
         "seconds": seconds, "result": result, "ahead": ahead, "timed_out": timed_out, "cost": cost, "tokens": tokens,
     })
-    return {"rc": code, "result": result, "ahead": ahead, "dirty": dirty, "timed_out": timed_out, "output": output}
+    down = unavailable(text) if result is None and not timed_out else ""
+    return {"rc": code, "result": result, "ahead": ahead, "dirty": dirty, "timed_out": timed_out, "output": output,
+            "unavailable": down, "runner": runner}
 
 
 # ---------------------------------------------------------------- plan
@@ -522,12 +524,13 @@ def plan_feature(root, conf, state, task, quiet=False):
         git("checkout", "--", ".", cwd=worktree)
         git("clean", "-fdq", cwd=worktree)
         say(f"  [{state['name']}] the planner left changes outside the plan ({', '.join(leftovers[:5])}); discarded", False)
+    down = unavailable(text) if why and not timed_out else ""
     ok = not why
     log_run(root, {"kind": "plan", "feature": state["name"], "runner": runner, "model": model, "rc": code,
                    "seconds": seconds, "size": size, "risk": risk, "ok": ok, "cost": cost, "tokens": tokens,
                    "why": why or None, "discarded": leftovers or None})
     if not ok:
-        return {"ok": False, "reason": why}
+        return {"ok": False, "reason": why, "unavailable": down, "runner": runner}
     return {"ok": True, "size": size, "risk": risk, "doc": doc}
 
 
@@ -658,11 +661,16 @@ def verify_feature(root, conf, state, task, quiet=False):
     text, cost, tokens = parse_usage(output)
     found = re.findall(r"^\s*VERIFY:\s*(PASS|FAIL|SKIPPED)\b", text, re.M | re.I)
     verdict = found[-1].upper() if found and code == 0 else "SKIPPED"
+    down = unavailable(text) if not found and not timed_out else ""
+    if down:
+        verdict = "UNAVAILABLE"
     log_run(root, {"kind": "verify", "feature": state["name"], "mode": "agent", "runner": runner, "model": model, "rc": code,
                    "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens})
     if is_dirty(worktree):  # the verifier must not leave anything behind for the next commit
         git("checkout", "--", ".", cwd=worktree)
         git("clean", "-fdq", cwd=worktree)
+    if down:
+        return {"ok": False, "status": "unavailable", "note": down, "runner": runner}
     if verdict == "FAIL":
         return {"ok": False, "status": "failed", "note": "the verifier found problems in the running app", "detail": tail(text, 60)}
     note = "verifier passed" if verdict == "PASS" else ("verifier could not run the app" if not timed_out else "verifier timed out")
@@ -720,6 +728,16 @@ def cmd_gates(args):
 
 # ---------------------------------------------------------------- build loop
 
+def runner_unavailable(root, state, role, runner, line):
+    """A runner that cannot work (quota, rate limit, login) is not a code problem and not a question for a human."""
+    note = (f"the {role} runner '{runner}' is unavailable: {line}. Nothing is lost: when it is back, resume with: "
+            f"factory go {state['name']}")
+    state.update(status="runner-unavailable", note=note, unavailable={"role": role, "runner": runner, "line": line})
+    save_state(root, state["name"], state)
+    log_run(root, {"kind": "unavailable", "feature": state["name"], "role": role, "runner": runner, "line": line})
+    return False
+
+
 def build_feature(root, conf, state, task, feedback="", runner=None, model=None, attempts=None, timeout=None, quiet=False):
     """Implement, run the gates, and feed failures back to the implementer within the failure budget."""
     attempts = int(attempts or cv(conf, "max_attempts"))
@@ -745,6 +763,8 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
         state["attempts"] = state.get("attempts", 0) + 1
         save_state(root, state["name"], state)
         outcome = implement(root, conf, state, task, feedback, runner, model, timeout, quiet)
+        if outcome["unavailable"]:
+            return runner_unavailable(root, state, "implementer", outcome["runner"], outcome["unavailable"])
         if outcome["rc"] != 0:
             reason = "timed out" if outcome["timed_out"] else f"runner exited {outcome['rc']}"
             state.update(status="failed", note=f"implement attempt {attempt}: {reason}")
@@ -786,13 +806,16 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
                     sources.append("acceptance")
         if not problems:
             verified = verify_feature(root, conf, state, task, quiet)
+            if verified is not None and verified["status"] == "unavailable":
+                return runner_unavailable(root, state, "verifier", verified["runner"], verified["note"])
             if verified is not None:
                 state["verify"] = {k: verified[k] for k in ("ok", "status", "note")}
                 if not verified["ok"]:
                     sources.append("verify")
                     problems.append("Runtime verification failed: " + verified["note"] + ".\n\n" + verified.get("detail", ""))
         if not problems:
-            state.update(status="implemented", gates=results, note=f"implemented in {attempt} attempt(s)")
+            state.update(status="implemented", gates=results, note=f"implemented in {attempt} attempt(s)",
+                         built=git("rev-parse", "HEAD", cwd=worktree).stdout.strip())
             save_state(root, state["name"], state)
             return True
         feedback = f"Attempt {attempt} of {attempts} did not pass.\n\n" + "\n\n".join(problems)
@@ -871,10 +894,13 @@ def review_feature(root, conf, state, bref, results, high=False, runner=None, mo
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-review.md", int(cv(conf, "timeout")), True)
     text, cost, tokens = parse_usage(output)
     verdict = parse_verdict(text) if code == 0 else "NEEDS_HUMAN"
+    down = unavailable(text) if not re.search(r"^\s*VERDICT:", text, re.M) and not timed_out else ""
+    if down:
+        verdict = "UNAVAILABLE"
     head = git("rev-parse", "HEAD", cwd=worktree).stdout.strip()
     log_run(root, {"kind": "review", "feature": state["name"], "runner": runner, "model": model, "rc": code,
                    "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens})
-    return {"verdict": verdict, "text": text, "sha": head, "model": model, "runner": runner}
+    return {"verdict": verdict, "text": text, "sha": head, "model": model, "runner": runner, "unavailable": down}
 
 
 # ---------------------------------------------------------------- RDD
@@ -923,6 +949,8 @@ def compose_pr(root, conf, state, results, review, risk, bref):
     red_line = "not checked (test_red = off)" if not red else f"{red['status']}: {red['note']}"
     verified = state.get("verify")
     verify_line = "not configured" if not verified else f"{verified['status']}: {verified['note']}"
+    if verified and verified.get("status") == "skipped":
+        verify_line = f"**SKIPPED**: {verified['note']}. Nobody used the running app for this change."
     acc = state.get("acceptance")
     suite = acceptance.load_suite(root, state["name"]) or {}
     acceptance_line = ("no sealed suite" + (f" ({suite.get('status')}: {suite.get('note')})" if suite.get("note") else "")
@@ -1085,6 +1113,9 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
             state["review"] = {k: review[k] for k in ("verdict", "sha", "model", "runner")}
             state["review_text"] = review["text"][-6000:]
             save_state(root, state["name"], state)
+        if review["verdict"] == "UNAVAILABLE":
+            runner_unavailable(root, state, "reviewer", review["runner"], review["unavailable"])
+            return finish(root, state, "runner-unavailable", state["note"] + " No PR was opened as if it had been reviewed.")
         if review["verdict"] == "FAIL":
             return finish(root, state, "review-failed", review["text"][-6000:])
         if review["verdict"] == "NEEDS_HUMAN":
@@ -1197,6 +1228,9 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
             state["status"] = "planning"
             save_state(root, state["name"], state)
             planned = plan_feature(root, conf, state, task, quiet)
+            if not planned["ok"] and planned.get("unavailable"):
+                runner_unavailable(root, state, "planner", planned["runner"], planned["unavailable"])
+                return {"status": "runner-unavailable", "message": state["note"], "pr_url": state.get("pr_url")}
             if not planned["ok"]:
                 return stop("failed", "planning failed: " + planned["reason"])
             state["plan"] = {k: planned[k] for k in ("size", "risk", "doc")}
@@ -1205,6 +1239,10 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
             approved = None
             if mode != "always" and plan["risk"] == "low" and cv(conf, "plan_approval") == "agent":
                 approved = review_plan(root, conf, state, task, quiet)
+            review = state.get("plan_review") or {}
+            if not approved and review.get("verdict") == "UNAVAILABLE":
+                runner_unavailable(root, state, "plan reviewer", review.get("runner"), review.get("unavailable"))
+                return {"status": "runner-unavailable", "message": state["note"], "pr_url": state.get("pr_url")}
             if not approved:
                 return stop("plan-review", f"plan ready for review ({plan['size']}, {plan['risk']} risk): "
                             f"{state['worktree']}/{plan['doc']}. Edit it if needed, then run: factory approve {state['name']} --run")
@@ -1220,6 +1258,10 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
         save_state(root, state["name"], state)
         acceptance.prepare(root, conf, state, task, quiet, retry=bool(suite))
         suite = acceptance.load_suite(root, state["name"]) or {}
+        if suite.get("status") == "unavailable":
+            author = suite.get("author") or {}
+            runner_unavailable(root, state, "acceptance author", author.get("runner"), suite.get("note"))
+            return {"status": "runner-unavailable", "message": state["note"], "pr_url": state.get("pr_url")}
         if required and suite.get("status") == "failed":
             return stop("acceptance-failed", f"the sealed acceptance suite could not be written ({suite.get('note')}), and "
                                              f"acceptance = on requires one. Fix the runner (factory runners), then run: "
@@ -1232,7 +1274,10 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
     while True:
         state["review_cycles"] = cycle
         save_state(root, state["name"], state)
-        if not build_feature(root, conf, state, task, feedback, runner, model, attempts, timeout, quiet):
+        head = git("rev-parse", "HEAD", cwd=state["worktree"]).stdout.strip() if Path(state["worktree"]).exists() else ""
+        if not feedback and state.get("built") and state["built"] == head:
+            say(f"  [{state['name']}] already built and checked at {head[:12]}: continuing with review and ship", quiet)
+        elif not build_feature(root, conf, state, task, feedback, runner, model, attempts, timeout, quiet):
             return {"status": state["status"], "message": state.get("note", ""), "pr_url": state.get("pr_url")}
         over = budget_problem(root, conf, state)
         if over:
@@ -1330,9 +1375,12 @@ def review_plan(root, conf, state, task, quiet=False):
                                           folder / f"{label}-plan-review.md", int(cv(conf, "timeout")), True)
     text, cost, tokens = parse_usage(output)
     verdict = parse_verdict(text) if code == 0 else "NEEDS_HUMAN"
+    down = unavailable(text) if not re.search(r"^\s*VERDICT:", text, re.M) else ""
+    if down:
+        verdict = "UNAVAILABLE"
     log_run(root, {"kind": "review", "feature": state["name"], "runner": runner, "model": model, "rc": code,
                    "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens, "stage": "plan"})
-    state["plan_review"] = {"verdict": verdict, "text": text[-3000:]}
+    state["plan_review"] = {"verdict": verdict, "text": text[-3000:], "runner": runner, "unavailable": down}
     save_state(root, state["name"], state)
     return f"agent ({runner})" if verdict == "PASS" else None
 
@@ -1420,7 +1468,7 @@ def cmd_review(args):
 
 EXIT_OK = {"merged", "pr-open", "ready"}
 EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked", "plan-review", "over-budget", "acceptance-failed",
-              "worktree-broken"}
+              "worktree-broken", "runner-unavailable"}
 
 
 def report(outcome):

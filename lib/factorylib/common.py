@@ -154,6 +154,23 @@ WINDOWS = os.name == "nt"
 TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 
 
+UNAVAILABLE_RE = re.compile(
+    r"hit your [\w\s-]{0,30}limit|usage limit|rate[ -]?limit|quota (?:exceeded|reached)|exceeded your (?:current )?quota"
+    r"|insufficient (?:credit|balance|quota)|credit balance is too low|\boverloaded\b|not logged in|please run /?login"
+    r"|invalid api key|authentication (?:failed|error)|\bunauthori[sz]ed\b|\b(?:401|429|529)\b", re.I)
+
+
+def unavailable(text):
+    """The line where a runner says it could not work at all (quota, rate limit, login), or ''.
+
+    Only meaningful when the role did not produce its expected answer: a working agent may well mention rate limits
+    in its normal output."""
+    for line in reversed((text or "").strip().splitlines()[-30:]):
+        if UNAVAILABLE_RE.search(line):
+            return line.strip()[:300]
+    return ""
+
+
 def posix_shell():
     """The bash that runs the kit's shell commands on Windows: FACTORY_SHELL, Git for Windows' bash, or a bash on
     PATH that is not WSL's launcher. None when there is none."""

@@ -153,10 +153,12 @@ def score_one(root, conf, state, status, name, force=False, quiet=False):
     code, output, seconds, _ = work.run_logged(command, root, folder / f"{label_stamp}-score-{scorer['name']}.md", timeout, True)
     text, cost, tokens = parse_usage(output)
     label, reason = parse_label(text, scorer) if code == 0 else (None, "")
+    down = "" if label else work.unavailable(text)
     record = {
         "kind": "score", "feature": state["name"], "scorer": scorer["name"], "status": status, "runner": runner,
         "model": model, "rc": code, "seconds": seconds, "cost": cost, "tokens": tokens,
         "label": label["value"] if label else None, "score": label["score"] if label else None,
+        "unavailable": down or None,
         "passed": (label["score"] >= scorer["passing_score"]) if label else None,
         "self_improvement": scorer["self_improvement"], "reason": reason[:600],
         "report": str(folder / f"{label_stamp}-score-{scorer['name']}.md"),
@@ -180,6 +182,9 @@ def run_scorers(root, conf, state, status, force=False, quiet=False, names=None)
             continue
         if record:
             results.append(record)
+            if record.get("unavailable"):  # the judge is out of quota: the other scorers would fail the same way
+                say(f"  [{state['name']}] scoring stopped, runner unavailable: {record['unavailable']}", quiet)
+                break
     return results
 
 

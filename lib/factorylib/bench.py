@@ -473,6 +473,12 @@ def cmd_run(root, conf, args):
             say(f"[{index}/{len(plan)}] {slug} with {config[0]} (trial {n})", args.quiet)
             record = run_trial(root, conf, suite, tasks[slug], config, n, suite["reviewers"], args.score, args.quiet)
             spent += record.get("total_minutes") or 0
+            if record.get("status") == "runner-unavailable":  # quota or login: every next trial would fail the same way
+                record["status"] = "error"
+                header["trials"].append(record)
+                header["stopped"] = f"a runner is unavailable ({record.get('note', '')[:200]}); {len(plan) - index} trial(s) not run"
+                say(f"Stopped: {header['stopped']}")
+                break
             header["trials"].append(record)
             write_json(out / "results.json", header)
             result = "solved" if record["solved"] else ("error: " + record.get("note", "") if record["status"] == "error" else "not solved")

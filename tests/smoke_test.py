@@ -1031,6 +1031,51 @@ check("a broken worktree stops before the agent runs", r.returncode != 0 and sta
       and "detached" in state["note"] and len([x for x in e.runs() if x["kind"] == "implement"]) == before, str(state))
 e.cleanup()
 
+scenario("SS. a runner out of quota is runner-unavailable, never needs-human, and go resumes where it stopped")
+e = Env("ss", {"plan": "off"})
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write(f"quota = sh {FAKES}/fake_quota.sh {{prompt_file}}\n")
+e.set_conf({"runner_review": "quota"})
+r = e.factory("go", "squota", "--prompt", "add squota", "--quiet", env={"FAKE_QUOTA_RC": "0"})
+state = e.feature_state("squota")
+check("review out of quota: runner-unavailable, not needs-human", r.returncode != 0 and state["status"] == "runner-unavailable"
+      and "5-hour limit" in state["note"] and "factory go squota" in state["note"], str(state.get("note")))
+check("no PR was opened as if it had been reviewed", not any("pr create" in c and "feat/squota" in c for c in e.gh_calls()))
+impl_before = len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "squota"])
+e.set_conf({"runner_review": "fake-review"})
+r = e.factory("go", "squota", "--quiet")
+check("go resumes at the review, without implementing again", r.returncode == 0 and impl_before == 1
+      and len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "squota"]) == 1, r.stdout + r.stderr)
+check("and opens the PR once reviewed", any("pr create" in c and "feat/squota" in c for c in e.gh_calls()))
+e.set_conf({"verify_agent": "on", "runner_verify": "quota", "verify_start": "npm run dev"})
+r = e.factory("go", "sverify", "--prompt", "add sverify", "--quiet")
+check("verifier out of quota: runner-unavailable, not fed back to the implementer", e.feature_state("sverify")["status"] == "runner-unavailable"
+      and len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "sverify"]) == 1, e.feature_state("sverify").get("note"))
+e.set_conf({"verify_agent": "off", "runner_score": "quota", "scoring": "on"})
+r = e.factory("go", "sscore", "--prompt", "add sscore", "--quiet")
+scores = [x for x in e.runs() if x["kind"] == "score" and x["feature"] == "sscore"]
+check("scorer out of quota: recorded as unavailable, the next scorers are not called", len(scores) == 1
+      and scores[0].get("unavailable") and "5-hour" in scores[0]["unavailable"], str(scores))
+e.set_conf({"runner_score": "fake-score", "plan": "auto", "runner_plan": "quota"})
+r = e.factory("go", "splan", "--prompt", "add splan", "--quiet")
+check("planner out of quota: runner-unavailable", e.feature_state("splan")["status"] == "runner-unavailable", e.feature_state("splan").get("note"))
+e.set_conf({"plan": "off", "acceptance": "auto", "runner_acceptance": "quota"})
+r = e.factory("go", "sacc", "--prompt", TASK, "--quiet")
+check("acceptance author out of quota: runner-unavailable, suite marked unavailable", e.feature_state("sacc")["status"] == "runner-unavailable"
+      and json.loads((acc_store(e) / "sacc" / "meta.json").read_text())["status"] == "unavailable", e.feature_state("sacc").get("note"))
+e.set_conf({"runner_acceptance": "fake"})
+r = e.factory("go", "sacc", "--quiet")
+check("and go writes the suite once the runner is back", r.returncode == 0
+      and json.loads((acc_store(e) / "sacc" / "meta.json").read_text())["status"] in ("active", "merged"), r.stdout + r.stderr)
+e.set_conf({"acceptance": "off", "runner_review": "quota"})
+for name in ("sq1", "sq2"):
+    e.factory("queue", "add", name, "--prompt", f"add {name}")
+r = e.factory("queue", "run", env={"FAKE_QUOTA_RC": "0"})
+items = {i["feature"]: i for i in (json.loads(p.read_text()) for p in (e.project / ".factory" / "queue").glob("*.json"))}
+check("queue stops starting items once a runner is unavailable", "a runner is unavailable" in r.stdout
+      and items["sq1"]["status"] == "blocked" and items["sq2"]["status"] == "queued", r.stdout + str({k: v["status"] for k, v in items.items()}))
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))

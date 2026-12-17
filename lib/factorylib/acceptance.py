@@ -200,6 +200,12 @@ def prepare(root, conf, state, task, quiet=False, retry=False):
         result = work.parse_result(text)
         log_run(root, {"kind": "acceptance-author", "feature": name, "runner": runner, "model": model, "rc": code,
                        "seconds": seconds, "result": result, "cost": cost, "tokens": tokens})
+        down = work.unavailable(text) if result is None and not timed_out else ""
+        if down:
+            save_suite(root, name, {"name": name, "status": "unavailable", "note": down,
+                                    "author": {"runner": runner, "model": model}})
+            say(f"  [{name}] the acceptance author runner '{runner}' is unavailable: {down}", False)
+            return None
         if code != 0 or result == "BLOCKED":
             why = "timed out" if timed_out else ("author reported BLOCKED" if result == "BLOCKED" else f"runner exited {code}")
             save_suite(root, name, {"name": name, "status": "blocked" if result == "BLOCKED" else "failed", "note": why,
