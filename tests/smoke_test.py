@@ -746,6 +746,47 @@ kappa_base = e.feature_state("kappa").get("base_sha", "")
 check("the second feature starts from a later base", kappa_base and kappa_base != kilo_state.get("base_sha")
       and e.git("merge-base", "--is-ancestor", kilo_state.get("base_sha", "x"), kappa_base).returncode == 0)
 
+scenario("LL. bench: candidates, new suite, tasks from past deliveries")
+# kappa was delivered before base SHAs were recorded: the SHA must come back from its merge commit
+kappa_meta_file = store / "kappa" / "meta.json"
+kappa_meta = json.loads(kappa_meta_file.read_text())
+kappa_meta.pop("base_sha", None)
+kappa_meta_file.write_text(json.dumps(kappa_meta))
+kappa_state_file = e.project / ".factory" / "features" / "kappa.json"
+kappa_state = json.loads(kappa_state_file.read_text())
+kappa_state.pop("base_sha", None)
+kappa_state_file.write_text(json.dumps(kappa_state))
+r = e.factory("bench", "candidates")
+check("candidates lists both delivered features", r.returncode == 0 and "kilo" in r.stdout and "kappa" in r.stdout, r.stdout + r.stderr)
+r = e.factory("bench", "new", "impl")
+suite_dir = e.project / ".factory" / "bench" / "impl"
+check("bench new writes suite.conf and a tasks folder", r.returncode == 0 and (suite_dir / "suite.conf").exists()
+      and (suite_dir / "tasks").is_dir(), r.stdout + r.stderr)
+r = e.factory("bench", "new", "impl")
+check("bench new refuses to overwrite a suite", r.returncode != 0 and "exists" in r.stderr, r.stdout + r.stderr)
+r = e.factory("bench", "add", "impl", "kilo", "kappa")
+check("bench add exits 0", r.returncode == 0, r.stdout + r.stderr)
+
+
+def front(path):
+    text = path.read_text()
+    head, body = text.split("\n---\n", 1)
+    return dict(l.split(": ", 1) for l in head.splitlines()[1:] if ": " in l), body
+
+
+kilo_task, kilo_body = front(suite_dir / "tasks" / "kilo.md")
+kappa_task, _ = front(suite_dir / "tasks" / "kappa.md")
+check("task pins the base SHA of the delivery", kilo_task.get("base_sha") == kilo_state["base_sha"], str(kilo_task))
+check("old delivery: base SHA recovered from the merge commit", kappa_task.get("base_sha") == kappa_base, f"{kappa_task} vs {kappa_base}")
+check("task names its sealed suite and keeps the prompt", kilo_task.get("acceptance") == "kilo" and "it is accepted" in kilo_body, str(kilo_task))
+plan_files = e.git("diff-tree", "--no-commit-id", "--name-only", "-r", kilo_task.get("plan_sha", "HEAD")).stdout.split()
+check("plan SHA is the commit that holds only the approved plan", kilo_task.get("plan_doc") == "odd/tasks/kilo.md"
+      and plan_files == ["odd/tasks/kilo.md"], f"{kilo_task} {plan_files}")
+conf_text = (suite_dir / "suite.conf").read_text()
+check("suite.conf lists the new tasks", re.search(r"^tasks = kilo, kappa$", conf_text, re.M), conf_text)
+r = e.factory("bench", "add", "impl", "nope")
+check("bench add rejects a feature without a sealed suite", r.returncode != 0 and "nope" in r.stderr, r.stdout + r.stderr)
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))
