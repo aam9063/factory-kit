@@ -1119,6 +1119,47 @@ r = e.factory("ship", "tuc", "--no-resolve")
 check("ship --no-resolve still stops at the conflict", e.feature_state("tuc")["status"] == "blocked-conflict", r.stdout + r.stderr)
 e.cleanup()
 
+scenario("UU. PR titles name the story; settled questions do not block a backlog")
+e = Env("uu")
+e.factory("queue", "add", "Coaches log in", "--prompt", "Epic E2: Coaching\nCoaches manage athletes.\n\nUser story S2: log in")
+e.factory("go", "uplain", "--prompt", "add uplain", "--quiet")
+e.factory("queue", "run")
+titles = [p["title"] for p in json.loads((e.gh_dir / "prs.json").read_text())]
+check("a story PR is titled by its story, not its epic", "feat(coaches-log-in): Coaches log in" in titles
+      and not any(t.startswith("feat: Epic") for t in titles), str(titles))
+check("an ad hoc delivery keeps its prompt as title", "feat: add uplain" in titles, str(titles))
+backlog_text = """# Backlog
+
+A task manager.
+
+## E1 Tasks
+Manage tasks.
+
+### S1 create-task: Create a task | size S | risk low | after: -
+As a user, I want to add a task.
+Acceptance:
+- the task appears
+
+## Open questions
+- [x] Storage: localStorage, no backend
+- Settled: one list only
+- ~~Dark theme?~~ yes, S5
+
+## Settled questions
+- Language: JavaScript
+
+## Notes
+- Keep the bundle small
+"""
+code = ("import sys, json; sys.path.insert(0, sys.argv[1]); from factorylib.backlog import parse; "
+        "r = parse(sys.stdin.read()); print(json.dumps({'q': r['questions'], 'e': r['errors'], 'n': len(r['stories'])}))")
+out = json.loads(subprocess.run([sys.executable, "-c", code, str(KIT / "lib")], input=backlog_text, capture_output=True, text=True).stdout)
+check("settled questions and extra sections do not block approval", out == {"q": [], "e": [], "n": 1}, str(out))
+out = json.loads(subprocess.run([sys.executable, "-c", code, str(KIT / "lib")], input=backlog_text.replace("- Settled: one list only",
+      "- Which colour for done tasks?"), capture_output=True, text=True).stdout)
+check("a real open question still blocks", out["q"] == ["Which colour for done tasks?"], str(out))
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))

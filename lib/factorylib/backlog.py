@@ -82,6 +82,14 @@ EPIC_RE = re.compile(r"^##\s+(E\d+)\s+(.+?)\s*$")
 STORY_RE = re.compile(r"^###\s+(S[\d.]+)\s+([a-z0-9][a-z0-9-]*)\s*:\s*([^|]+?)\s*(?:\|\s*(.*))?$")
 
 
+SETTLED_RE = re.compile(r"^-\s*(\[x\]|~~|(settled|resolved|decided|answered|answer)\s*[:\-])", re.I)
+
+
+def settled(line):
+    """An open-question bullet that already carries its answer: '- [x] ...', '- ~~...~~', '- Settled: ...'."""
+    return bool(SETTLED_RE.match(line.strip()))
+
+
 def parse(text):
     """Parse odd/backlog.md into {goal, epics: [{id, title, description, stories}], questions, errors, warnings}."""
     epics, questions, errors, warnings = [], [], [], []
@@ -99,8 +107,10 @@ def parse(text):
                 section = "epic"
             elif "open question" in line.lower():
                 epic, section = None, "questions"
-            else:
-                errors.append(f"line {number}: '## ' heading must be '## E<n> Title' or '## Open questions'")
+            else:  # Settled questions, Decisions, Notes...: kept for people, ignored by the factory
+                epic, section = None, "other"
+                if not re.search(r"settled|decision|resolved|answered|note", line, re.I):
+                    warnings.append(f"line {number}: section '{line[3:].strip()}' is not an epic (## E<n> Title): ignored")
             continue
         if line.startswith("### "):
             match = STORY_RE.match(line)
@@ -125,7 +135,7 @@ def parse(text):
             section = "story"
             continue
         if section == "questions":
-            if line.strip().startswith("-") and line.strip() not in ("-", "- none", "- None"):
+            if line.strip().startswith("-") and line.strip() not in ("-", "- none", "- None") and not settled(line):
                 questions.append(line.strip()[1:].strip())
         elif section == "story" and story is not None:
             story["body"].append(line)

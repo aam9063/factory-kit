@@ -940,8 +940,13 @@ def compose_pr(root, conf, state, results, review, risk, bref):
     fm = conf.get("feature_map", "docs/feature-map.md")
     docs = [c for c in changed if c.startswith("odd/tasks/")]
     constraint = any("Proposed constraint" in (Path(worktree) / d).read_text() for d in docs if (Path(worktree) / d).exists())
-    first = (state.get("task") or state.get("title")).strip().splitlines()[0][:72]
-    title = first if re.match(r"^[a-z]+(\([^)]+\))?!?: ", first) else f"feat: {first}"
+    named = (state.get("title") or "").strip()
+    if named and named != state["name"]:  # a story or queue item: its own title, so the PR list tells them apart
+        named = named.splitlines()[0]
+        title = (named if re.match(r"^[a-z]+(\([^)]+\))?!?: ", named) else f"feat({state['name']}): {named}")[:72]
+    else:
+        first = (state.get("task") or state.get("title")).strip().splitlines()[0][:72]
+        title = first if re.match(r"^[a-z]+(\([^)]+\))?!?: ", first) else f"feat: {first}"
     risk_line = "RDD not used" if risk is None else (
         "RDD assessment failed (treated as high risk)" if risk["due"] is None else
         ("high risk" if risk["due"] else "not high risk") + (f" ({risk['reason']})" if risk["reason"] else ""))
