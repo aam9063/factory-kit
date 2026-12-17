@@ -229,7 +229,8 @@ def prepare(root, conf, state, task, quiet=False):
         except subprocess.TimeoutExpired:
             base_rc = 124
         meta = {"name": name, "files": tests, "contract": contract, "created": now(), "base_rc": base_rc,
-                "author": {"runner": runner, "model": model}, "branch": state["branch"]}
+                "author": {"runner": runner, "model": model}, "branch": state["branch"],
+                "base_sha": git("rev-parse", "HEAD", cwd=scratch).stdout.strip() or None}
         if base_rc == 0:
             meta.update(status="vacuous", note="the suite already passes on the base code, so it proves nothing")
             save_suite(root, name, meta)

@@ -115,6 +115,7 @@ def create_feature(root, conf, name, base=None, setup=True, lock=None, title=Non
     state = {
         "name": slug, "title": title or name, "branch": branch, "base": base, "worktree": str(worktree),
         "status": "created", "created": now(), "task": task or "", "issue": issue, "pr_url": None,
+        "base_sha": git("rev-parse", "HEAD", cwd=worktree).stdout.strip() or None,
     }
     save_state(root, slug, state)
     return state
@@ -1203,6 +1204,7 @@ def record_delivery(root, conf, name, outcome, start, quiet=False):
         "attempts": len(implements), "review_cycles": state.get("review_cycles", 0), "seconds": wait_seconds(start),
         "agent_minutes": round(minutes, 1), "cost": round(cost, 4) if cost else None,
         "red": (state.get("red") or {}).get("status"), "plan": (state.get("plan") or {}).get("size"),
+        "base_sha": state.get("base_sha"),
     })
     try:
         from .backlog import render_board

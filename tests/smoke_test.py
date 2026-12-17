@@ -730,6 +730,22 @@ r = e.factory("go", "julib", "--prompt", "x", "--quiet", env={"FAKE_PLAN_RISK": 
 check("high-risk plan still stops for you", r.returncode == 2 and e.feature_state("julib")["status"] == "plan-review", r.stdout + r.stderr)
 e.cleanup()
 
+scenario("KK. bench: base SHA recorded on every delivery")
+e = Env("kk")
+for feat in ("kilo", "kappa"):
+    r = e.factory("go", feat, "--prompt", TASK, "--quiet")
+    check(f"{feat} delivered with a sealed suite", r.returncode == 0, r.stdout + r.stderr)
+store = acc_store(e)
+kilo_meta = json.loads((store / "kilo" / "meta.json").read_text())
+kilo_state = e.feature_state("kilo")
+check("feature state records the base SHA", re.fullmatch(r"[0-9a-f]{40}", kilo_state.get("base_sha", "")), str(kilo_state))
+check("sealed suite meta records the same base SHA", kilo_meta.get("base_sha") and kilo_meta.get("base_sha") == kilo_state.get("base_sha"), str(kilo_meta))
+rec = [x for x in e.runs() if x["kind"] == "feature" and x["feature"] == "kilo"]
+check("delivery record carries the base SHA", rec and rec[-1].get("base_sha") and rec[-1].get("base_sha") == kilo_state.get("base_sha"), str(rec))
+kappa_base = e.feature_state("kappa").get("base_sha", "")
+check("the second feature starts from a later base", kappa_base and kappa_base != kilo_state.get("base_sha")
+      and e.git("merge-base", "--is-ancestor", kilo_state.get("base_sha", "x"), kappa_base).returncode == 0)
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))
