@@ -321,11 +321,17 @@ def merged_suites(root, conf, exclude):
     return suites[:limit]
 
 
+def suite_of(state):
+    """The sealed suite that grades this work: its own, or the replayed delivery's in a benchmark trial."""
+    return state.get("acceptance_suite") or state["name"]
+
+
 def check(root, conf, state, quiet=False):
     """Run the feature's sealed suite and the regression suites. None when there is nothing to run."""
-    own = load_suite(root, state["name"])
-    own = own if own and own.get("status") == "active" else None
-    regression = merged_suites(root, conf, state["name"])
+    own = load_suite(root, suite_of(state))
+    usable = ("active", "merged") if state.get("bench") else ("active",)
+    own = own if own and own.get("status") in usable else None
+    regression = merged_suites(root, conf, suite_of(state))
     if not own and not regression:
         return None
     sweep(root, state["name"], state["worktree"])
@@ -364,9 +370,10 @@ def feedback(result):
     return "\n\n".join(parts)
 
 
-def contract_text(root, name):
+def contract_text(root, name, allow_merged=False):
     meta = load_suite(root, name)
-    if not meta or meta.get("status") != "active" or not meta.get("contract"):
+    usable = ("active", "merged") if allow_merged else ("active",)
+    if not meta or meta.get("status") not in usable or not meta.get("contract"):
         return ""
     return ("## Interface contract (fixed)\n\nSealed acceptance checks that you cannot see will run after the gates. "
             "They rely on this public interface. Implement it exactly, and meet every criterion of the task, edge cases "

@@ -9,14 +9,22 @@ Definitions live in the project (.factory/bench/<suite>/), results next to the s
 (~/.factory/bench/<project-key>/<suite>/<run>/), so agents working in the project never read the results.
 """
 import re
+import shutil
+import time
 from pathlib import Path
 
-from . import acceptance, work
-from .common import DEFAULTS, FactoryError, factory_home, fdir, git, load_state, main_root, read_conf, slugify
+from . import acceptance, measure, work
+from .common import (
+    DEFAULTS, FactoryError, cv, factory_home, fdir, git, load_state, main_root, now, read_conf, read_json, read_jsonl,
+    run, runs_log, save_state, say, set_sink, slugify, stamp, tail, write_json,
+)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 KNOWN_KEYS = set(DEFAULTS) | set(work.COMMAND_GATE_KEYS)
 TASK_KEYS = ("base_sha", "acceptance", "plan_doc", "plan_sha", "title", "source")
+# Fair context for every trial: nothing that depends on what happened after the replayed delivery.
+FORCED = {"board": "off", "lessons_max": "0", "acceptance_regression": "off", "scoring": "off"}
+BUILD_KINDS = ("plan", "implement", "verify")
 
 SUITE_TEMPLATE = """# Benchmark suite. Guide: docs/10-benchmarks.md in the factory kit.
 name = {name}
@@ -257,6 +265,226 @@ def candidates(root, conf):
     return rows
 
 
+# ---------------------------------------------------------------- trials
+
+def effective_conf(conf, overrides):
+    merged = dict(conf)
+    merged.update(overrides)
+    merged.update(FORCED)
+    return merged
+
+
+def spend(rows, kinds):
+    minutes = sum(r.get("seconds") or 0 for r in rows if r.get("kind") in kinds) / 60
+    costs = [r["cost"] for r in rows if r.get("kind") in kinds and isinstance(r.get("cost"), (int, float))]
+    tokens = [r["tokens"] for r in rows if r.get("kind") in kinds and isinstance(r.get("tokens"), (int, float))]
+    return round(minutes, 2), (round(sum(costs), 4) if costs else None), (sum(tokens) if tokens else None)
+
+
+def trial_rows(root, name):
+    return [r for r in read_jsonl(runs_log(root)) if r.get("feature") == name]
+
+
+def remove_trial(root, path, branch):
+    if Path(path).exists():
+        git("worktree", "remove", "--force", str(path), cwd=root)
+        shutil.rmtree(path, ignore_errors=True)
+    git("worktree", "prune", cwd=root)
+    git("branch", "-D", branch, cwd=root)
+    for parent in (Path(path).parent, Path(path).parent.parent):
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
+
+
+def reuse_plan(root, state, task):
+    """Commit the delivery's approved plan into the trial, as the planner would have."""
+    content = git("show", f"{task['plan_sha']}:{task['plan_doc']}", cwd=root)
+    if content.returncode != 0:
+        return False
+    worktree = Path(state["worktree"])
+    doc = f"odd/tasks/{state['name']}.md"
+    (worktree / doc).parent.mkdir(parents=True, exist_ok=True)
+    (worktree / doc).write_text(content.stdout)
+    git("add", doc, cwd=worktree)
+    committed = git("commit", "-q", "-m", f"docs(odd): plan {state['name']}", cwd=worktree)
+    if committed.returncode != 0:
+        return False
+    state["plan"] = {"size": "reused", "risk": "reused", "doc": doc}
+    return True
+
+
+def run_reviews(root, base_conf, trial_conf, state, reviewers, solved, quiet):
+    """Every reviewer reviews the same committed result. A reviewer that changes it is caught and undone."""
+    worktree = Path(state["worktree"])
+    head = git("rev-parse", "HEAD", cwd=worktree).stdout.strip()
+    results = state.get("gates") or work.run_gates(worktree, trial_conf)[1]
+    reviews = []
+    for name, overrides in reviewers:
+        conf = effective_conf(base_conf, overrides)
+        review = work.review_feature(root, conf, state, state["base"], results, runner=cv(conf, "runner_review"),
+                                     model=cv(conf, "model_review"), quiet=quiet)
+        tampered = git("rev-parse", "HEAD", cwd=worktree).stdout.strip() != head or work.is_dirty(worktree)
+        if tampered:
+            git("reset", "-q", "--hard", head, cwd=worktree)
+            git("clean", "-fdq", cwd=worktree)
+        verdict = review["verdict"]
+        row = ([r for r in trial_rows(root, state["name"]) if r.get("kind") == "review"] or [{}])[-1]
+        reviews.append({
+            "reviewer": name, "verdict": verdict, "tampered": tampered,
+            "agree": ((verdict == "PASS") == solved) if verdict in ("PASS", "FAIL") else None,
+            "minutes": round((row.get("seconds") or 0) / 60, 2), "cost": row.get("cost"), "tokens": row.get("tokens"),
+        })
+        say(f"  [{state['name']}] reviewer {name}: {verdict}" + (" (it changed the code: undone)" if tampered else ""), quiet)
+    return reviews
+
+
+def run_trial(root, base_conf, suite, task, config, number, reviewers, score, quiet):
+    cname, overrides = config
+    conf = effective_conf(base_conf, overrides)
+    name = slugify(f"{task['slug']}-{cname}-{number}")
+    branch = f"bench/{suite['name']}/{task['slug']}/{cname}/{number}"
+    path = work.worktrees_root(root, conf) / ".bench" / f"{suite['name']}-{cname}-{number}" / task["slug"]
+    record = {"task": task["slug"], "config": cname, "trial": number, "name": name, "base_sha": task["base_sha"],
+              "status": "error", "solved": None, "attempts": 0, "plan": None, "acceptance": None, "reviews": [],
+              "started": now()}
+    remove_trial(root, path, branch)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    added = git("worktree", "add", "-q", "-b", branch, str(path), task["base_sha"], cwd=root)
+    if added.returncode != 0:
+        record["note"] = "could not create the trial worktree: " + added.stderr.strip()
+        return record
+    try:
+        setup = cv(conf, "setup")
+        if setup:
+            res = run(setup, cwd=path)
+            if res.returncode != 0:
+                record["note"] = f"setup failed ({setup}): " + tail(res.stdout + res.stderr, 5)
+                return record
+        state = {
+            "name": name, "title": task.get("title") or task["slug"], "branch": branch, "base": task["base_sha"],
+            "base_sha": task["base_sha"], "worktree": str(path), "status": "created", "created": now(),
+            "task": task["prompt"], "bench": True, "acceptance_suite": task["acceptance"],
+            "started_epoch": round(time.time(), 1),
+        }
+        if suite["plan"] == "reuse" and task.get("plan_sha"):
+            if not reuse_plan(root, state, task):
+                record["note"] = "could not commit the reused plan into the trial"
+                return record
+            record["plan"] = "reused"
+        elif suite["plan"] == "fresh":
+            planned = work.plan_feature(root, conf, state, task["prompt"], quiet)
+            record["plan"] = "fresh"
+            if planned["ok"]:
+                state["plan"] = {k: planned[k] for k in ("size", "risk", "doc")}
+        save_state(root, name, state)
+        if suite["plan"] == "fresh" and not state.get("plan"):
+            state.update(status="failed", note="planning failed")
+            ok = False
+        else:
+            ok = work.build_feature(root, conf, state, task["prompt"], quiet=quiet)
+        state = load_state(root, name) or state
+        own = (state.get("acceptance") or {}).get("own")
+        solved = bool(ok and own == "pass")
+        diff = git("diff", f"{task['base_sha']}...HEAD", cwd=path).stdout
+        folder = work.run_dir(root, name)
+        (folder / "final.diff").write_text(diff)
+        stat = git("diff", "--shortstat", f"{task['base_sha']}...HEAD", cwd=path).stdout.strip()
+        record.update(status=state.get("status"), note=state.get("note", ""), solved=solved, acceptance=own,
+                      attempts=state.get("attempts", 0), diff=stat)
+        if reviewers and work.commits_ahead(path, task["base_sha"]) > (1 if record["plan"] == "reused" else 0):
+            record["reviews"] = run_reviews(root, base_conf, conf, state, reviewers, solved, quiet)
+        if score:
+            scores = measure.run_scorers(root, conf, state, state.get("status", ""), force=True, quiet=quiet)
+            record["scores"] = {s["scorer"]: s.get("score") for s in scores}
+        minutes, cost, tokens = spend(trial_rows(root, name), BUILD_KINDS)
+        record.update(minutes=minutes, cost=cost, tokens=tokens,
+                      total_minutes=spend(trial_rows(root, name), BUILD_KINDS + ("review", "score"))[0])
+        return record
+    finally:
+        record["finished"] = now()
+        remove_trial(root, path, branch)
+
+
+def matrix(suite, configs, trials):
+    """Trial by trial, then task by task, then configuration: a budget stop leaves comparable rows."""
+    return [(task, config, n) for n in range(1, trials + 1) for task in suite["tasks"] for config in configs]
+
+
+def history_minutes(root):
+    rows = [r for r in read_jsonl(fdir(root) / "runs.jsonl") if r.get("kind") == "feature" and r.get("agent_minutes")]
+    return (sum(r["agent_minutes"] for r in rows) / len(rows), len(rows)) if rows else (None, 0)
+
+
+def cmd_run(root, conf, args):
+    suite = load_suite_def(root, args.suite)
+    if not suite["configs"]:
+        raise FactoryError(f"suite '{suite['name']}' has no config: lines. Add at least one to {suite['dir'] / 'suite.conf'}")
+    if not suite["tasks"]:
+        raise FactoryError(f"suite '{suite['name']}' has no tasks. Add some with: factory bench add {suite['name']} FEATURE")
+    configs = suite["configs"]
+    if args.config:
+        wanted = [c.strip() for c in args.config.split(",") if c.strip()]
+        unknown = [c for c in wanted if c not in {name for name, _ in configs}]
+        if unknown:
+            raise FactoryError(f"unknown config(s): {', '.join(unknown)}. Defined: {', '.join(n for n, _ in configs)}")
+        configs = [c for c in configs if c[0] in wanted]
+    tasks = {slug: load_task(suite, slug) for slug in suite["tasks"]}
+    problems = [f"{slug}: {p}" for slug, task in tasks.items() for p in check_task(root, task)]
+    if problems:
+        raise FactoryError("the suite cannot run:\n  " + "\n  ".join(problems))
+    trials = args.trials or suite["trials"] or int(cv(conf, "bench_trials") or 1)
+    plan = matrix(suite, configs, trials)
+    budget = float(cv(conf, "bench_max_minutes") or 0)
+    mean, seen = history_minutes(root)
+    estimate = (f"about {mean * len(plan):.0f} agent minutes (mean of {seen} past deliveries), plus reviews"
+                if mean else "no history to estimate from")
+    print(f"Suite '{suite['name']}': {len(suite['tasks'])} task(s) x {len(configs)} config(s) x {trials} = {len(plan)} trial(s).")
+    print(f"Reviewers per trial: {', '.join(n for n, _ in suite['reviewers']) or 'none'}. Plan: {suite['plan']}. "
+          f"Budget: {budget:g} agent minutes (bench_max_minutes). Estimate: {estimate}.")
+    if args.dry_run:
+        for task, (cname, overrides), n in plan:
+            shown = ", ".join(f"{k}={v}" for k, v in overrides.items()) or "project defaults"
+            print(f"  trial {n}  {task:<24} {cname:<14} {shown}")
+        return 0
+    out = results_root(root, suite["name"]) / stamp()
+    suffix = 1
+    while out.exists():
+        suffix += 1
+        out = out.with_name(f"{out.name.split('.')[0]}.{suffix}")
+    out.mkdir(parents=True)
+    header = {"suite": suite["name"], "description": suite["description"], "plan": suite["plan"], "trials_per": trials,
+              "configs": {n: o for n, o in configs}, "reviewers": {n: o for n, o in suite["reviewers"]},
+              "tasks": {slug: {"base_sha": t["base_sha"], "acceptance": t["acceptance"]} for slug, t in tasks.items()},
+              "started": now(), "trials": [], "stopped": None}
+    write_json(out / "results.json", header)
+    spent = 0.0
+    set_sink(out)
+    try:
+        for index, (slug, config, n) in enumerate(plan, 1):
+            over = work.budget_problem(root, conf)
+            if budget and spent >= budget:
+                over = f"bench budget reached: {spent:.0f} of {budget:g} agent minutes"
+            if over:
+                header["stopped"] = f"{over}; {len(plan) - index + 1} trial(s) not run"
+                say(f"Stopped: {header['stopped']}")
+                break
+            say(f"[{index}/{len(plan)}] {slug} with {config[0]} (trial {n})", args.quiet)
+            record = run_trial(root, conf, suite, tasks[slug], config, n, suite["reviewers"], args.score, args.quiet)
+            spent += record.get("total_minutes") or 0
+            header["trials"].append(record)
+            write_json(out / "results.json", header)
+            result = "solved" if record["solved"] else ("error: " + record.get("note", "") if record["status"] == "error" else "not solved")
+            say(f"  -> {result} ({record.get('attempts', 0)} attempt(s))", args.quiet)
+    finally:
+        set_sink(None)
+        header["finished"] = now()
+        write_json(out / "results.json", header)
+    print(f"Results: {out / 'results.json'}")
+    return 0
+
+
 # ---------------------------------------------------------------- commands
 
 def cmd_candidates(root, conf, args):
@@ -306,7 +534,7 @@ def cmd_add(root, conf, args):
     return 0
 
 
-ACTIONS = {"candidates": cmd_candidates, "new": cmd_new, "add": cmd_add}
+ACTIONS = {"candidates": cmd_candidates, "new": cmd_new, "add": cmd_add, "run": cmd_run}
 
 
 def cmd_bench(args):

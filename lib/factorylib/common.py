@@ -93,9 +93,14 @@ DEFAULTS = {
     "review_comment": "on",
     "plan_approval": "human",
     "risky_paths": "",
+    # benchmarks (factory bench): agent minutes one suite run may spend, trials per task and configuration
+    "bench_max_minutes": "120",
+    "bench_trials": "1",
 }
 
 _log_lock = threading.Lock()
+# Bench mode: one folder that receives this process's telemetry, feature states and run logs instead of the project.
+_SINK = {}
 
 
 class FactoryError(Exception):
@@ -193,8 +198,28 @@ def fdir(root):
     return path
 
 
+def set_sink(folder=None):
+    """Bench mode on (a folder) or off (None). Nothing a trial does may reach the project's records."""
+    _SINK.clear()
+    if folder:
+        _SINK["dir"] = Path(folder)
+        _SINK["dir"].mkdir(parents=True, exist_ok=True)
+
+
+def sink():
+    return _SINK.get("dir")
+
+
+def runs_log(root):
+    return sink() / "runs.jsonl" if sink() else fdir(root) / "runs.jsonl"
+
+
+def _states_dir(root):
+    return sink() / "features" if sink() else fdir(root) / "features"
+
+
 def run_dir(root, slug):
-    path = fdir(root) / "runs" / slug
+    path = (sink() / "trials" / slug) if sink() else (fdir(root) / "runs" / slug)
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -216,18 +241,18 @@ def read_json(path):
 
 
 def load_state(root, slug):
-    return read_json(fdir(root) / "features" / f"{slug}.json")
+    return read_json(_states_dir(root) / f"{slug}.json")
 
 
 def save_state(root, slug, state):
-    folder = fdir(root) / "features"
-    folder.mkdir(exist_ok=True)
+    folder = _states_dir(root)
+    folder.mkdir(parents=True, exist_ok=True)
     state["updated"] = now()
     write_json(folder / f"{slug}.json", state)
 
 
 def all_states(root):
-    folder = fdir(root) / "features"
+    folder = _states_dir(root)
     if not folder.exists():
         return []
     states = (read_json(p) for p in sorted(folder.glob("*.json")))
@@ -262,6 +287,10 @@ def log_run(root, record):
     """Append to the project log and to the central telemetry shared by every project."""
     record = {"ts": now(), "epoch": round(time.time(), 1), "project": Path(root).name, **record}
     line = json.dumps(record) + "\n"
+    if sink():
+        with _log_lock, (sink() / "runs.jsonl").open("a") as handle:
+            handle.write(line)
+        return
     with _log_lock:
         with (fdir(root) / "runs.jsonl").open("a") as handle:
             handle.write(line)
