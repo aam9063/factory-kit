@@ -48,6 +48,34 @@ def add_item(root, title, prompt, runner=None, model=None, issue=None, feature=N
     return item
 
 
+def reconcile(root):
+    """Bring queue items in line with the features they deliver.
+
+    factory go, approve --run and ship change a feature without touching its queue item. Without this, a later
+    queue run would deliver a shipped feature again, or a story would stay blocked after its plan was approved."""
+    states = {s["name"]: s for s in all_states(root)}
+    changed = []
+    for item in list_items(root):
+        state = states.get(item["feature"])
+        if item["status"] == "running" or not state:
+            continue
+        status = state.get("status")
+        new = None
+        if status in work.EXIT_OK and item["status"] != "done":
+            new = "done"
+        elif status == "approved" and item["status"] in ("blocked", "failed"):
+            new = "queued"  # plan approved without --run: the queue may deliver it now
+        elif status == "plan-review" and item["status"] == "queued":
+            new = "blocked"
+        if new:
+            item["status"] = new
+            item["result"] = status + (f" {state['pr_url']}" if state.get("pr_url") else "")
+            item["message"] = f"updated from the feature state ({status})"
+            save_item(root, item, render=False)
+            changed.append(item)
+    return changed
+
+
 def waiting_for(item, states):
     """Dependencies of a queue item that are not merged into the integration branch yet."""
     return [d for d in item.get("after") or [] if (states.get(d) or {}).get("status") != "merged"]
@@ -166,6 +194,7 @@ def cmd_queue(args):
         item = add_item(root, args.title, prompt, runner=args.runner, model=args.model, after=after)
         print(f"Queued {item['id']}")
     elif args.action == "list":
+        reconcile(root)
         items = list_items(root)
         if not items:
             print("Queue is empty.")

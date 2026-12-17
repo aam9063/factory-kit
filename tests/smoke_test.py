@@ -1076,6 +1076,49 @@ check("queue stops starting items once a runner is unavailable", "a runner is un
       and items["sq1"]["status"] == "blocked" and items["sq2"]["status"] == "queued", r.stdout + str({k: v["status"] for k, v in items.items()}))
 e.cleanup()
 
+scenario("TT. the queue follows the features; ship resolves conflicts with work merged outside the delivery")
+
+
+def queue_items(env):
+    return {i["feature"]: i for i in (json.loads(p.read_text()) for p in (env.project / ".factory" / "queue").glob("*.json"))}
+
+
+e = Env("tt", {"plan": "auto"}, {"FAKE_PLAN_SIZE": "medium"})
+for name in ("tqa", "tqb", "tqc"):
+    e.factory("queue", "add", name, "--prompt", f"add {name}")
+r = e.factory("go", "tqc", "--prompt", "add tqc", "--quiet", env={"FAKE_PLAN_SIZE": "small"})
+check("a queued feature delivered by hand", r.returncode == 0, r.stdout + r.stderr)
+check("its queue item is done at once", queue_items(e)["tqc"]["status"] == "done", str(queue_items(e)["tqc"]))
+r = e.factory("queue", "run")
+items = queue_items(e)
+check("queue run: medium plans wait for approval", items["tqa"]["status"] == "blocked" and items["tqb"]["status"] == "blocked", r.stdout)
+check("the hand-delivered feature was not delivered again", len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "tqc"]) == 1)
+r = e.factory("approve", "tqa", "--run", "--quiet")
+check("approve --run delivers and the item is done", r.returncode == 0 and queue_items(e)["tqa"]["status"] == "done", str(queue_items(e)["tqa"]))
+e.factory("approve", "tqb")
+check("approve without --run puts the item back in the queue", queue_items(e)["tqb"]["status"] == "queued", str(queue_items(e)["tqb"]))
+r = e.factory("queue", "run")
+check("and the next queue run delivers it", queue_items(e)["tqb"]["status"] == "done", r.stdout)
+e.cleanup()
+
+e = Env("tt2", {"max_review_cycles": "1"}, {"FAKE_SHARED": "1"})
+r = e.factory("go", "tua", "--prompt", "x", "--no-merge", "--quiet")
+check("first feature: PR open, waiting for a human", r.returncode == 0 and e.feature_state("tua")["status"] == "pr-open", r.stdout + r.stderr)
+r = e.factory("go", "tub", "--prompt", "x", "--quiet")
+check("a second feature touching the same file merges first", r.returncode == 0 and e.feature_state("tub")["status"] == "merged")
+impl = len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "tua"])
+r = e.factory("ship", "tua")
+check("ship resolves the conflict instead of stopping", r.returncode == 0 and e.feature_state("tua")["status"] == "merged", r.stdout[-1500:] + r.stderr)
+check("through one fix run", len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "tua"]) == impl + 1
+      and len([x for x in e.runs() if x["kind"] == "conflict" and x["feature"] == "tua"]) == 1)
+shared = e.git("show", "dev:shared.txt", cwd=e.remote).stdout
+check("both changes kept, no markers", "tua" in shared and "tub" in shared and "<<<<" not in shared, shared)
+e.factory("go", "tuc", "--prompt", "x", "--no-merge", "--quiet")
+e.factory("go", "tud", "--prompt", "x", "--quiet")
+r = e.factory("ship", "tuc", "--no-resolve")
+check("ship --no-resolve still stops at the conflict", e.feature_state("tuc")["status"] == "blocked-conflict", r.stdout + r.stderr)
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))

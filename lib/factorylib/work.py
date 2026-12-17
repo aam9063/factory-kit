@@ -1084,10 +1084,12 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
         if state.get("sync") == "merge":  # the branch has a merge commit: rebasing would replay the conflicts
             if git("merge", "--no-edit", bref, cwd=worktree).returncode != 0:
                 git("merge", "--abort", cwd=worktree)
-                return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Resolve them in {worktree} and run ship again.")
+                return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Run factory ship {state['name']} (the fix "
+                                                              f"runner resolves them) or resolve them in {worktree}.")
         elif git("rebase", bref, cwd=worktree).returncode != 0:
             git("rebase", "--abort", cwd=worktree)
-            return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Resolve them in {worktree} and run ship again.")
+            return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Run factory ship {state['name']} (the fix "
+                                                          f"runner resolves them) or resolve them in {worktree}.")
     if commits_ahead(worktree, bref) == 0:
         raise FactoryError("no commits to ship on this branch")
 
@@ -1482,10 +1484,47 @@ def report(outcome):
     raise SystemExit(2 if outcome["status"] in EXIT_HUMAN else 1)
 
 
+def ship_resolving(root, conf, name, merge=True, quiet=False):
+    """Ship, and when the branch conflicts with its base, let the fix runner resolve it, as the delivery loop does.
+
+    Someone merging another PR (the trust gate asks you to) is the usual reason: that must not turn into a manual
+    merge."""
+    outcome = ship_feature(root, conf, name, merge=merge, quiet=quiet)
+    tries, limit = 0, int(cv(conf, "conflict_retries") or 0)
+    while outcome["status"] == "blocked-conflict" and tries < limit:
+        tries += 1
+        state = load_state(root, slugify(name))
+        feedback = start_conflict_merge(root, conf, state)
+        if not feedback:
+            break
+        state["feedback_source"] = "conflict"
+        state["conflicts"] = state.get("conflicts", 0) + 1
+        save_state(root, state["name"], state)
+        say(f"  [{state['name']}] conflict with {state['base']}: the fix runner resolves it ({tries} of {limit})", quiet)
+        if not build_feature(root, conf, state, state.get("task") or "", feedback, quiet=quiet):
+            state = load_state(root, state["name"]) or state
+            return {"status": state["status"], "message": state.get("note", ""), "pr_url": state.get("pr_url")}
+        outcome = ship_feature(root, conf, name, merge=merge, quiet=quiet)
+    return outcome
+
+
+def _reconcile_queue(root):
+    try:
+        from .queue import reconcile
+        reconcile(root)
+    except Exception:  # the queue is bookkeeping: never let it hide a delivery result
+        pass
+
+
 def cmd_ship(args):
     root = main_root(args.project)
     conf = read_conf(root)
-    report(ship_feature(root, conf, args.name, merge=not args.no_merge))
+    if args.no_resolve:
+        outcome = ship_feature(root, conf, args.name, merge=not args.no_merge)
+    else:
+        outcome = ship_resolving(root, conf, args.name, merge=not args.no_merge)
+    _reconcile_queue(root)
+    report(outcome)
 
 
 def cmd_go(args):
@@ -1495,6 +1534,7 @@ def cmd_go(args):
     task = read_task(args, existing)
     outcome = deliver(root, conf, args.name, task, merge=not args.no_merge, runner=args.runner, model=args.model,
                       attempts=args.attempts, timeout=args.timeout, quiet=args.quiet, base=args.base)
+    _reconcile_queue(root)
     report(outcome)
 
 
@@ -1515,7 +1555,10 @@ def cmd_approve(args):
     save_state(root, state["name"], state)
     print(f"Plan for '{state['name']}' approved.")
     if args.run:
-        report(deliver(root, conf, state["name"], state["task"], merge=not args.no_merge, quiet=args.quiet))
+        outcome = deliver(root, conf, state["name"], state["task"], merge=not args.no_merge, quiet=args.quiet)
+        _reconcile_queue(root)
+        report(outcome)
+    _reconcile_queue(root)
     print(f"Next: factory go {state['name']}")
 
 

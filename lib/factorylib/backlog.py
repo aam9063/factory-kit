@@ -456,8 +456,9 @@ def sync_github(root, all_cards=None):
 
 def refresh(root, conf=None):
     """PR states from GitHub, board files, issue labels. Safe to call often."""
-    from . import work
+    from . import queue, work
     work.refresh_prs(root)
+    queue.reconcile(root)
     all_cards = render_board(root)
     if (read_json_safe(fdir(root) / "backlog.json") or {}).get("github"):
         sync_github(root, all_cards)
