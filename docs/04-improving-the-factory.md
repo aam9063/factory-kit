@@ -52,4 +52,6 @@ A prose rule that a lint or test already covers is dead weight. Remove it and le
 
 ## Useful metrics
 
-To decide which runtime goes with which kind of feature, note in each feature's Log the runtime, model, number of attempts and whether you had to intervene. After 10 to 15 features you will see which combination works best.
+To decide which runtime goes with which kind of feature, do not wait for impressions: replay 6 to 8 past deliveries
+under each candidate configuration with `factory bench` (see `10-benchmarks.md`). It reports solved and first-try
+rates, attempts, minutes and cost per implementer, and false approvals per reviewer.

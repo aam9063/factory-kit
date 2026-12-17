@@ -15,7 +15,7 @@ from pathlib import Path
 from . import acceptance, board, lessons
 from .common import (
     FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, parse_usage, read_conf,
-    read_jsonl, run, run_dir, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
+    read_jsonl, run, run_dir, runs_log, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
 )
 from .scaffold import load_runners
 
@@ -53,7 +53,11 @@ def is_dirty(cwd):
 
 
 def base_ref(root, conf, base):
-    """The freshest ref for the base branch: the remote-tracking one when it is ahead of the local one."""
+    """The freshest ref for the base branch: the remote-tracking one when it is ahead of the local one.
+
+    A full commit SHA (a benchmark trial) is its own base."""
+    if re.fullmatch(r"[0-9a-f]{40}", base or ""):
+        return base
     remote = cv(conf, "remote")
     git("fetch", remote, base, "--quiet", cwd=root)
     local = rev_exists(f"refs/heads/{base}", root)
@@ -115,6 +119,7 @@ def create_feature(root, conf, name, base=None, setup=True, lock=None, title=Non
     state = {
         "name": slug, "title": title or name, "branch": branch, "base": base, "worktree": str(worktree),
         "status": "created", "created": now(), "task": task or "", "issue": issue, "pr_url": None,
+        "base_sha": git("rev-parse", "HEAD", cwd=worktree).stdout.strip() or None,
     }
     save_state(root, slug, state)
     return state
@@ -155,7 +160,7 @@ def feature_spend(root, state):
     """Agent minutes and cost spent on this feature since its delivery started."""
     since = state.get("started_epoch", 0)
     minutes, cost = 0.0, 0.0
-    for r in read_jsonl(fdir(root) / "runs.jsonl"):
+    for r in read_jsonl(runs_log(root)):
         if r.get("feature") == state["name"] and r.get("kind") in AGENT_KINDS and r.get("epoch", 0) >= since:
             minutes += r.get("seconds", 0) / 60
             cost += r.get("cost") or 0
@@ -320,14 +325,15 @@ def implement(root, conf, state, task, feedback="", runner=None, model=None, tim
     if found:
         log_run(root, {"kind": "overlap", "feature": state["name"], "with": {k: len(v) for k, v in found.items()}})
     acceptance.sweep(root, state["name"], worktree)
-    extra = (acceptance.contract_text(root, state["name"]), lessons.prompt_block(root, conf))
+    extra = (acceptance.contract_text(root, acceptance.suite_of(state), allow_merged=bool(state.get("bench"))),
+             lessons.prompt_block(root, conf))
     prompt_file.write_text(compose_implement_prompt(conf, state, task, feedback, board_text, extra))
     command = build_command(root, conf, runner, model, prompt_file)
     say(f"  [{state['name']}] implement with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-implement.log", timeout, quiet)
     text, cost, tokens = parse_usage(output)
     result = parse_result(text)
-    if feedback and state.get("feedback_source") != "conflict":
+    if feedback and state.get("feedback_source") != "conflict" and not state.get("bench"):
         lessons.record(root, state["name"], text, state.get("feedback_source") or "retry")
     ahead = commits_ahead(worktree, bref)
     dirty = is_dirty(worktree)
@@ -1196,13 +1202,14 @@ def record_delivery(root, conf, name, outcome, start, quiet=False):
         except FactoryError:
             pass
     minutes, cost = feature_spend(root, state) if state.get("started_epoch") else (0.0, 0.0)
-    implements = [r for r in read_jsonl(fdir(root) / "runs.jsonl")
+    implements = [r for r in read_jsonl(runs_log(root))
                   if r.get("feature") == name and r.get("kind") == "implement" and r.get("epoch", 0) >= state.get("started_epoch", 0)]
     log_run(root, {
         "kind": "feature", "feature": name, "status": outcome["status"], "merged": outcome["status"] == "merged",
         "attempts": len(implements), "review_cycles": state.get("review_cycles", 0), "seconds": wait_seconds(start),
         "agent_minutes": round(minutes, 1), "cost": round(cost, 4) if cost else None,
         "red": (state.get("red") or {}).get("status"), "plan": (state.get("plan") or {}).get("size"),
+        "base_sha": state.get("base_sha"),
     })
     try:
         from .backlog import render_board

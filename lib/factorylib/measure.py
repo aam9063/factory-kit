@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .common import (
     KIT, FactoryError, cv, factory_home, fdir, git, has, is_on, log_run, main_root, now, parse_usage, read_conf, read_json,
-    read_jsonl, run, run_dir, say, stamp, tail, telemetry_dir, write_json,
+    read_jsonl, run, run_dir, runs_log, say, stamp, tail, telemetry_dir, write_json,
 )
 from . import work
 
@@ -79,7 +79,7 @@ def _transcripts(root, state):
 def _events(root, state):
     since = state.get("started_epoch", 0)
     lines = []
-    for r in read_jsonl(fdir(root) / "runs.jsonl"):
+    for r in read_jsonl(runs_log(root)):
         if r.get("feature") == state["name"] and r.get("epoch", 0) >= since and r.get("kind") != "score":
             keep = {k: v for k, v in r.items() if k not in ("ts", "project", "feature") and v not in (None, "")}
             lines.append("- " + json.dumps(keep))

@@ -2,14 +2,15 @@
 import argparse
 import sys
 
-from . import acceptance, backlog, copilot, lessons, measure, queue, scaffold, work
+from . import acceptance, backlog, bench, copilot, lessons, measure, queue, scaffold, work
 from .common import VERSION, FactoryError, print_error
 
 EPILOG = """\
 Set up a project:   init, onboard, render, check, hooks, sync, sync-all, protect
 Automated work:     feature, run, gates, review, ship, go, approve, acceptance, lessons
 Queue and autopilot: queue add|list|pull|run|clear, autopilot, status, board
-Measure and improve: stats, score, trust, prose, improve, import copilot
+Measure and improve: stats, score, trust, prose, improve, import copilot,
+                     bench candidates|new|add|run|report
 Housekeeping:       runners, abort, prune
 Merging the integration branch into the main branch is never automated.
 """
@@ -79,6 +80,19 @@ def build_parser():
     p.add_argument("name", nargs="?")
     project(p)
     p.set_defaults(fn=acceptance.cmd_acceptance)
+
+    p = sub.add_parser("bench", help="benchmarks: replay past deliveries under several model configurations")
+    p.add_argument("action", choices=["candidates", "new", "add", "run", "report"])
+    p.add_argument("suite", nargs="?", help="suite name (all actions but candidates)")
+    p.add_argument("features", nargs="*", help="delivered features to add as tasks (add)")
+    p.add_argument("--config", help="run only these configurations (comma list)")
+    p.add_argument("--trials", type=int, help="trials per task and configuration (default: the suite's)")
+    p.add_argument("--dry-run", action="store_true", help="print the trial matrix and an estimate, run nothing")
+    p.add_argument("--score", action="store_true", help="also run the scorers on every trial")
+    p.add_argument("--run", dest="run_id", help="report: which run (default: the latest)")
+    p.add_argument("--quiet", action="store_true")
+    project(p)
+    p.set_defaults(fn=bench.cmd_bench)
 
     p = sub.add_parser("lessons", help="lessons implementers recorded after rejections (shown to later implement calls)")
     p.add_argument("--clear", action="store_true", help="forget every lesson")

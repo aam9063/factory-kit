@@ -730,6 +730,169 @@ r = e.factory("go", "julib", "--prompt", "x", "--quiet", env={"FAKE_PLAN_RISK": 
 check("high-risk plan still stops for you", r.returncode == 2 and e.feature_state("julib")["status"] == "plan-review", r.stdout + r.stderr)
 e.cleanup()
 
+scenario("KK. bench: base SHA recorded on every delivery")
+e = Env("kk")
+for feat in ("kilo", "kappa"):
+    r = e.factory("go", feat, "--prompt", TASK, "--quiet")
+    check(f"{feat} delivered with a sealed suite", r.returncode == 0, r.stdout + r.stderr)
+store = acc_store(e)
+kilo_meta = json.loads((store / "kilo" / "meta.json").read_text())
+kilo_state = e.feature_state("kilo")
+check("feature state records the base SHA", re.fullmatch(r"[0-9a-f]{40}", kilo_state.get("base_sha", "")), str(kilo_state))
+check("sealed suite meta records the same base SHA", kilo_meta.get("base_sha") and kilo_meta.get("base_sha") == kilo_state.get("base_sha"), str(kilo_meta))
+rec = [x for x in e.runs() if x["kind"] == "feature" and x["feature"] == "kilo"]
+check("delivery record carries the base SHA", rec and rec[-1].get("base_sha") and rec[-1].get("base_sha") == kilo_state.get("base_sha"), str(rec))
+kappa_base = e.feature_state("kappa").get("base_sha", "")
+check("the second feature starts from a later base", kappa_base and kappa_base != kilo_state.get("base_sha")
+      and e.git("merge-base", "--is-ancestor", kilo_state.get("base_sha", "x"), kappa_base).returncode == 0)
+
+scenario("LL. bench: candidates, new suite, tasks from past deliveries")
+# kappa was delivered before base SHAs were recorded: the SHA must come back from its merge commit
+kappa_meta_file = store / "kappa" / "meta.json"
+kappa_meta = json.loads(kappa_meta_file.read_text())
+kappa_meta.pop("base_sha", None)
+kappa_meta_file.write_text(json.dumps(kappa_meta))
+kappa_state_file = e.project / ".factory" / "features" / "kappa.json"
+kappa_state = json.loads(kappa_state_file.read_text())
+kappa_state.pop("base_sha", None)
+kappa_state_file.write_text(json.dumps(kappa_state))
+r = e.factory("bench", "candidates")
+check("candidates lists both delivered features", r.returncode == 0 and "kilo" in r.stdout and "kappa" in r.stdout, r.stdout + r.stderr)
+r = e.factory("bench", "new", "impl")
+suite_dir = e.project / ".factory" / "bench" / "impl"
+check("bench new writes suite.conf and a tasks folder", r.returncode == 0 and (suite_dir / "suite.conf").exists()
+      and (suite_dir / "tasks").is_dir(), r.stdout + r.stderr)
+r = e.factory("bench", "new", "impl")
+check("bench new refuses to overwrite a suite", r.returncode != 0 and "exists" in r.stderr, r.stdout + r.stderr)
+r = e.factory("bench", "add", "impl", "kilo", "kappa")
+check("bench add exits 0", r.returncode == 0, r.stdout + r.stderr)
+
+
+def front(path):
+    text = path.read_text()
+    head, body = text.split("\n---\n", 1)
+    return dict(l.split(": ", 1) for l in head.splitlines()[1:] if ": " in l), body
+
+
+kilo_task, kilo_body = front(suite_dir / "tasks" / "kilo.md")
+kappa_task, _ = front(suite_dir / "tasks" / "kappa.md")
+check("task pins the base SHA of the delivery", kilo_task.get("base_sha") == kilo_state["base_sha"], str(kilo_task))
+check("old delivery: base SHA recovered from the merge commit", kappa_task.get("base_sha") == kappa_base, f"{kappa_task} vs {kappa_base}")
+check("task names its sealed suite and keeps the prompt", kilo_task.get("acceptance") == "kilo" and "it is accepted" in kilo_body, str(kilo_task))
+plan_files = e.git("diff-tree", "--no-commit-id", "--name-only", "-r", kilo_task.get("plan_sha", "HEAD")).stdout.split()
+check("plan SHA is the commit that holds only the approved plan", kilo_task.get("plan_doc") == "odd/tasks/kilo.md"
+      and plan_files == ["odd/tasks/kilo.md"], f"{kilo_task} {plan_files}")
+conf_text = (suite_dir / "suite.conf").read_text()
+check("suite.conf lists the new tasks", re.search(r"^tasks = kilo, kappa$", conf_text, re.M), conf_text)
+r = e.factory("bench", "add", "impl", "nope")
+check("bench add rejects a feature without a sealed suite", r.returncode != 0 and "nope" in r.stderr, r.stdout + r.stderr)
+
+scenario("MM. bench run: isolated trials graded by the sealed suites, reviewers measured against them")
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write(f"fake-lazy = FAKE_ACC_LAZY=1 sh {FAKES}/fake_impl.sh {{prompt_file}}\n"
+                 f"fake-tamper = sh {FAKES}/fake_tamper_review.sh {{prompt_file}}\n")
+with (suite_dir / "suite.conf").open("a") as handle:
+    handle.write("config: good | runner_implement=fake\n"
+                 "config: lazy | runner_implement=fake-lazy | max_attempts=1\n"
+                 "reviewer: tamper | runner_review=fake-tamper\n"
+                 "reviewer: yes | runner_review=fake-review\n")
+e.git("add", "-A")
+e.git("commit", "-q", "-m", "test: bench suite")
+central = e.tmp / "home" / ".factory" / "telemetry" / "runs.jsonl"
+before = {
+    "runs": len(e.runs()), "central": len(central.read_text().splitlines()),
+    "lessons": (e.project / ".factory" / "lessons.jsonl").read_text() if (e.project / ".factory" / "lessons.jsonl").exists() else "",
+    "states": sorted(p.name for p in (e.project / ".factory" / "features").glob("*.json")),
+    "dev": e.git("rev-parse", "dev", cwd=e.remote).stdout, "main": e.git("rev-parse", "main", cwd=e.remote).stdout,
+    "local": e.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads").stdout, "gh": len(e.gh_calls()),
+}
+e.set_conf({"bench_trials": "2"})
+r = e.factory("bench", "run", "impl", "--dry-run")
+check("an empty trials line falls back to bench_trials", "x 2 = 8 trial(s)" in r.stdout, r.stdout + r.stderr)
+e.set_conf({"bench_trials": "1"})
+r = e.factory("bench", "run", "impl", "--dry-run")
+check("dry run prints the 4-trial matrix and runs nothing", r.returncode == 0 and "4 trial(s)" in r.stdout
+      and not (e.tmp / "home" / ".factory" / "bench").exists(), r.stdout + r.stderr)
+r = e.factory("bench", "run", "impl", "--quiet")
+check("bench run exits 0", r.returncode == 0, r.stdout + r.stderr)
+bench_home = e.tmp / "home" / ".factory" / "bench"
+runs_found = sorted(bench_home.glob("*/impl/*/results.json"))
+results = json.loads(runs_found[-1].read_text()) if runs_found else {"trials": []}
+trials = {(t["task"], t["config"]): t for t in results["trials"]}
+check("four trials recorded", len(trials) == 4, str(list(trials)))
+good = [trials.get((t, "good"), {}) for t in ("kilo", "kappa")]
+lazy = [trials.get((t, "lazy"), {}) for t in ("kilo", "kappa")]
+check("good config solves both tasks on the first try", all(t.get("solved") and t.get("attempts") == 1 for t in good), str(good))
+check("lazy config with one attempt solves none", all(t.get("solved") is False and t.get("acceptance") == "fail" for t in lazy), str(lazy))
+check("trials started from the pinned base", all(t.get("base_sha") == kilo_state["base_sha"] for t in (trials.get(("kilo", "good"), {}), trials.get(("kilo", "lazy"), {}))))
+check("the reused plan reached the implementer", all(t.get("plan") == "reused" for t in good + lazy), str(good))
+yes = [rv for t in trials.values() for rv in t.get("reviews", []) if rv["reviewer"] == "yes"]
+check("approving reviewer: agrees on solved trials, false approvals on failed ones",
+      sorted((rv["agree"], rv["verdict"]) for rv in yes) == [(False, "PASS"), (False, "PASS"), (True, "PASS"), (True, "PASS")], str(yes))
+tamper = [rv for t in trials.values() for rv in t.get("reviews", []) if rv["reviewer"] == "tamper"]
+check("a reviewer that commits is caught and undone", tamper and all(rv["tampered"] for rv in tamper), str(tamper))
+later_prompts = list(runs_found[-1].parent.glob("trials/*/*-review.prompt.md"))
+check("the next reviewer never saw the tampered commit", later_prompts and not any("tamper.txt" in p.read_text() for p in later_prompts), str(later_prompts))
+check("final diffs saved per trial", len(list(runs_found[-1].parent.glob("trials/*/final.diff"))) == 4)
+impl_prompt = next(runs_found[-1].parent.glob("trials/kilo-good-1/*-implement.prompt.md")).read_text()
+check("trial prompt: original task, approved plan and the sealed contract, no lessons or board",
+      "it is accepted" in impl_prompt and "## Approved plan" in impl_prompt and "Interface contract (fixed)" in impl_prompt
+      and "Lessons from rejections" not in impl_prompt and "shared board" not in impl_prompt, impl_prompt[-1500:])
+trial_log = [json.loads(l) for l in (runs_found[-1].parent / "runs.jsonl").read_text().splitlines()]
+check("trial telemetry kept in the results folder", any(x["kind"] == "implement" and x["feature"] == "kilo-lazy-1" for x in trial_log)
+      and any(x["kind"] == "acceptance" and x["own"] == "fail" for x in trial_log), str(trial_log[:3]))
+plan_in_trial = next(runs_found[-1].parent.glob("trials/kilo-good-1/final.diff")).read_text()
+check("the reused plan is the delivery's own plan document", "odd/tasks/kilo-good-1.md" in plan_in_trial and "S1: the file exists" in plan_in_trial)
+check("project telemetry untouched", len(e.runs()) == before["runs"], f"{len(e.runs())} vs {before['runs']}")
+check("central telemetry untouched", len(central.read_text().splitlines()) == before["central"])
+check("lessons untouched", ((e.project / ".factory" / "lessons.jsonl").read_text() if (e.project / ".factory" / "lessons.jsonl").exists() else "") == before["lessons"])
+check("no bench feature states in the project", sorted(p.name for p in (e.project / ".factory" / "features").glob("*.json")) == before["states"])
+check("remote dev and main untouched", e.git("rev-parse", "dev", cwd=e.remote).stdout == before["dev"]
+      and e.git("rev-parse", "main", cwd=e.remote).stdout == before["main"])
+check("no bench branches left and local branches unchanged",
+      e.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads").stdout == before["local"], e.git("branch", "-a").stdout)
+check("no worktrees left", len(e.git("worktree", "list").stdout.splitlines()) == 1, e.git("worktree", "list").stdout)
+check("gh never called", len(e.gh_calls()) == before["gh"])
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write(f"fake-slow = sleep 1; sh {FAKES}/fake_impl.sh {{prompt_file}}\n")
+with (suite_dir / "suite.conf").open("a") as handle:
+    handle.write("config: slow | runner_implement=fake-slow\n")
+e.set_conf({"bench_max_minutes": "0.01"})
+r = e.factory("bench", "run", "impl", "--config", "slow", "--quiet")
+latest = sorted(bench_home.glob("*/impl/*/results.json"))
+budget_run = json.loads(latest[-1].read_text())
+check("bench budget stops before the next trial", r.returncode == 0 and len(budget_run["trials"]) == 1
+      and "1 trial(s) not run" in (budget_run.get("stopped") or ""), json.dumps(budget_run)[:600])
+check("each run gets its own results folder", len(latest) == 2, str(latest))
+e.set_conf({"bench_max_minutes": "120"})
+r = e.factory("bench", "run", "impl", "--config", "nope")
+check("unknown --config is rejected", r.returncode != 0 and "nope" in r.stderr, r.stdout + r.stderr)
+
+scenario("NN. bench report and scoring")
+first_run = runs_found[-1].parent
+report_md = (first_run / "report.md").read_text() if (first_run / "report.md").exists() else ""
+check("bench run writes report.md", report_md.startswith("# Bench: impl"), report_md[:300])
+r = e.factory("bench", "report", "impl", "--run", first_run.name)
+rows = {l.split("|")[1].strip(): [c.strip() for c in l.split("|")[2:-1]] for l in r.stdout.splitlines() if l.startswith("| ")}
+check("implementer table: good 2/2 on the first try, lazy 0/2", rows.get("good", [""])[0].startswith("2/2")
+      and rows.get("good", ["", ""])[1] == "2/2" and rows.get("lazy", [""])[0].startswith("0/2"), r.stdout)
+check("reviewer table: the approver agrees half the time with two false approvals",
+      rows.get("yes", [""])[:4] == ["4", "50%", "2", "0"], r.stdout)
+check("reviewer table: the tamperer is flagged", rows.get("tamper", [""] * 6)[5] == "4", r.stdout)
+check("per-task table names every cell", "| kilo |" in r.stdout and "| kappa |" in r.stdout and "not solved" in r.stdout, r.stdout)
+r = e.factory("bench", "report", "impl")
+check("report defaults to the latest run", r.returncode == 0 and "| slow |" in r.stdout and "Stopped early" in r.stdout, r.stdout)
+runs_before = len(e.runs())
+r = e.factory("bench", "run", "impl", "--config", "good", "--score", "--quiet", env={"FAKE_EFF": "mostly_efficient"})
+scored = json.loads(sorted(bench_home.glob("*/impl/*/results.json"))[-1].read_text())
+check("--score grades every trial into the bench results", r.returncode == 0 and all(
+    t.get("scores", {}).get("efficiency") == 0.8 and "test-quality" in t.get("scores", {}) for t in scored["trials"]), json.dumps(scored["trials"])[:800])
+check("report shows the scorer columns", "efficiency" in r.stdout and "0.80" in r.stdout, r.stdout[-1500:])
+check("scoring stays out of project telemetry", len(e.runs()) == runs_before)
+r = e.factory("bench", "report", "nosuite")
+check("report on an unknown suite fails clearly", r.returncode != 0 and "nosuite" in r.stderr, r.stderr)
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))
