@@ -15,7 +15,7 @@ from pathlib import Path
 from . import acceptance, board, lessons
 from .common import (
     FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, parse_usage, read_conf,
-    read_flat, read_jsonl, run, run_dir, runs_log, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
+    TEXT, WINDOWS, read_flat, read_jsonl, run, run_dir, runs_log, save_state, shell_command, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
 )
 from .scaffold import KIT, load_runners
 
@@ -287,8 +287,8 @@ def build_command(root, conf, runner, model, prompt_file):
     template = runners[runner]
     if not model:
         template = re.sub(r"\s*--model\s+\{model\}", "", template)
-    mapping = {
-        "prompt_file": shlex.quote(str(prompt_file)),
+    mapping = {  # bash on Windows reads C:/x/y.md fine, while backslashes would need escaping
+        "prompt_file": shlex.quote(Path(prompt_file).as_posix() if WINDOWS else str(prompt_file)),
         "model": shlex.quote(model) if model else "",
         "allowed_tools": shlex.quote(",".join(allowed_tools(conf))),
         "disallowed_tools": shlex.quote(",".join(disallowed_tools(conf, root))),
@@ -301,22 +301,27 @@ def run_logged(command, cwd, log_path, timeout, quiet=False):
     start = time.time()
     flag = {"timeout": False}
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    args, shell = shell_command(command)
     process = subprocess.Popen(
-        command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        args, shell=shell, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **TEXT,
+        start_new_session=not WINDOWS, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if WINDOWS else 0,
     )
 
     def kill():
         flag["timeout"] = True
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
+            if WINDOWS:  # no process groups: end the whole tree the agent started
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+            else:
+                os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, OSError):
             pass
 
     timer = threading.Timer(timeout, kill)
     timer.start()
     chunks = []
     try:
-        with open(log_path, "w") as log:
+        with open(log_path, "w", encoding="utf-8") as log:
             for line in process.stdout:
                 chunks.append(line)
                 log.write(line)
@@ -850,6 +855,8 @@ def compose_pr(root, conf, state, results, review, risk, bref):
     suite = acceptance.load_suite(root, state["name"]) or {}
     acceptance_line = ("no sealed suite" + (f" ({suite.get('status')}: {suite.get('note')})" if suite.get("note") else "")
                        if not acc else f"own suite {acc.get('own') or 'none'}, regression {acc.get('regression') or 'none'}")
+    if not acc and suite.get("status") in ("failed", "unavailable"):
+        acceptance_line = f"**NOT AVAILABLE**: the acceptance author failed ({suite.get('note')}). Only the gates checked this."
     risky = state.get("risky") or []
     risky_line = "none" if not risky else ", ".join(risky[:10]) + " (waits for you)"
     found = board.overlaps(root, conf, state["name"], changed)
@@ -1134,10 +1141,17 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
             state["plan_approved"] = "auto (small, low risk)"
         save_state(root, state["name"], state)
 
-    if not acceptance.load_suite(root, state["name"]):
+    suite = acceptance.load_suite(root, state["name"]) or {}
+    required = cv(conf, "acceptance").lower() in ("on", "always", "true", "yes", "1")
+    if not suite or (suite.get("status") == "failed" and required) or suite.get("status") == "unavailable":
         state["status"] = "acceptance"
         save_state(root, state["name"], state)
-        acceptance.prepare(root, conf, state, task, quiet)
+        acceptance.prepare(root, conf, state, task, quiet, retry=bool(suite))
+        suite = acceptance.load_suite(root, state["name"]) or {}
+        if required and suite.get("status") == "failed":
+            return stop("acceptance-failed", f"the sealed acceptance suite could not be written ({suite.get('note')}), and "
+                                             f"acceptance = on requires one. Fix the runner (factory runners), then run: "
+                                             f"factory go {state['name']}")
 
     feedback = ""
     cycles = int(cv(conf, "max_review_cycles"))
@@ -1333,7 +1347,7 @@ def cmd_review(args):
 
 
 EXIT_OK = {"merged", "pr-open", "ready"}
-EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked", "plan-review", "over-budget"}
+EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked", "plan-review", "over-budget", "acceptance-failed"}
 
 
 def report(outcome):

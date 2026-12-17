@@ -148,21 +148,61 @@ def is_on(conf, key):
     return cv(conf, key).lower() in ("on", "true", "yes", "1")
 
 
+WINDOWS = os.name == "nt"
+# Child output is decoded as UTF-8 everywhere. On Windows the locale codec (cp1252) would crash on the first
+# byte it cannot map, and the agent's work would be lost with it.
+TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
+
+
+def posix_shell():
+    """The bash that runs the kit's shell commands on Windows: FACTORY_SHELL, Git for Windows' bash, or a bash on
+    PATH that is not WSL's launcher. None when there is none."""
+    forced = os.environ.get("FACTORY_SHELL", "").strip()
+    if forced:
+        return forced
+    found_git = shutil.which("git")
+    if found_git:
+        home = Path(found_git).resolve().parent.parent  # ...\Git\cmd\git.exe -> ...\Git
+        for candidate in (home / "bin" / "bash.exe", home / "usr" / "bin" / "bash.exe"):
+            if candidate.exists():
+                return str(candidate)
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower():
+        return found
+    return None
+
+
+def shell_command(command):
+    """(args, shell) to run one shell command string.
+
+    runners.conf and the gates are POSIX shell ($(cat file), &&, quotes). On Linux and macOS that is /bin/sh. On
+    Windows cmd.exe would pass $(cat file) through as text, so the command goes through bash (Git Bash) instead.
+    FACTORY_SHELL forces a shell on any system."""
+    forced = os.environ.get("FACTORY_SHELL", "").strip()
+    if WINDOWS or forced:
+        bash = forced or posix_shell()
+        if bash:
+            return [bash, "-c", command], False
+    return command, True
+
+
+def shell_name():
+    args, shell = shell_command("true")
+    if not shell:
+        return args[0]
+    return "cmd.exe (no bash found: runners that use $(...) will not work)" if WINDOWS else "/bin/sh"
+
+
 def run(cmd, cwd=None, timeout=None, input_text=None, env=None):
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        shell=isinstance(cmd, str),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        input=input_text,
-        env=env,
-    )
+    shell = False
+    if isinstance(cmd, str):
+        cmd, shell = shell_command(cmd)
+    return subprocess.run(cmd, cwd=cwd, shell=shell, capture_output=True, timeout=timeout, input=input_text, env=env,
+                          **TEXT)
 
 
 def git(*args, cwd=None, check=False):
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, **TEXT)
     if check and result.returncode != 0:
         raise FactoryError(f"git {' '.join(args)} failed: {result.stderr.strip() or result.stdout.strip()}")
     return result

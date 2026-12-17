@@ -958,6 +958,42 @@ check("planning failed", r.returncode != 0 and "plan" in kinds, r.stdout + r.std
 check("no scorer ran on it", "score" not in kinds, str(kinds))
 e.cleanup()
 
+scenario("QQ. Windows-proofing: undecodable output, POSIX shell, a broken acceptance author is never silent")
+e = Env("qq")
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write(f"fake-bytes = printf '\\235 caf\\303\\251 \\342\\200\\235\\n'; sh {FAKES}/fake_impl.sh {{prompt_file}}\n"
+                 "broken = sh -c 'exit 1' {prompt_file}\n")
+e.set_conf({"runner_implement": "fake-bytes"})
+r = e.factory("go", "qbytes", "--prompt", "add qbytes", "--quiet")
+check("output with bytes that are not UTF-8 does not crash the run", r.returncode == 0 and "Traceback" not in r.stderr, r.stdout + r.stderr)
+e.set_conf({"runner_implement": "fake"})
+probe = e.tmp / "probe.md"
+probe.write_text("expanded-prompt")
+code = ("import os, shutil, sys; sys.path.insert(0, sys.argv[1]); from factorylib import common; common.WINDOWS = True; "
+        "os.environ.pop('FACTORY_SHELL', None); args, shell = common.shell_command('echo $(cat ' + sys.argv[2] + ')'); "
+        "print(shell, os.path.basename(args[0])); print(common.run('echo $(cat ' + sys.argv[2] + ')').stdout.strip())")
+r = subprocess.run([sys.executable, "-c", code, str(KIT / "lib"), str(probe)], capture_output=True, text=True, env=e.env)
+check("on Windows commands go through bash, so $(cat file) is expanded", r.stdout.split("\n")[:2] == ["False bash", "expanded-prompt"], r.stdout + r.stderr)
+r = e.factory("runners")
+check("factory runners names the shell", "Commands run through: /bin/sh" in r.stdout, r.stdout[:300])
+e.set_conf({"acceptance": "auto", "runner_acceptance": "broken"})
+r = e.factory("go", "qauto", "--prompt", TASK)
+check("acceptance auto: a broken author warns loudly and the delivery goes on", r.returncode == 0
+      and "WARNING: the acceptance author failed" in r.stdout, r.stdout[-1500:] + r.stderr)
+body = next((c for c in e.gh_calls() if "pr create" in c and "qauto" in c), "")
+bodies = sorted((e.project / ".factory" / "runs" / "qauto").glob("*-pr-body.md"))
+check("the PR says the sealed suite is NOT AVAILABLE", bodies and "**NOT AVAILABLE**" in bodies[-1].read_text(), body)
+e.set_conf({"acceptance": "on"})
+r = e.factory("go", "qon", "--prompt", TASK, "--quiet")
+check("acceptance on: a broken author stops the delivery", r.returncode != 0 and e.feature_state("qon")["status"] == "acceptance-failed",
+      r.stdout + r.stderr)
+check("no PR was opened for it", not any("feat/qon" in c and "pr create" in c for c in e.gh_calls()))
+e.set_conf({"runner_acceptance": "fake"})
+r = e.factory("go", "qon", "--quiet")
+check("once the runner works, go resumes and writes the suite", r.returncode == 0 and (acc_store(e) / "qon" / "meta.json").exists()
+      and json.loads((acc_store(e) / "qon" / "meta.json").read_text())["status"] in ("active", "merged"), r.stdout + r.stderr)
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))
