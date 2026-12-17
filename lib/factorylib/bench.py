@@ -325,8 +325,7 @@ def run_reviews(root, base_conf, trial_conf, state, reviewers, solved, quiet):
     reviews = []
     for name, overrides in reviewers:
         conf = effective_conf(base_conf, overrides)
-        review = work.review_feature(root, conf, state, state["base"], results, runner=cv(conf, "runner_review"),
-                                     model=cv(conf, "model_review"), quiet=quiet)
+        review = work.review_feature(root, conf, state, state["base"], results, quiet=quiet)
         tampered = git("rev-parse", "HEAD", cwd=worktree).stdout.strip() != head or work.is_dirty(worktree)
         if tampered:
             git("reset", "-q", "--hard", head, cwd=worktree)
@@ -334,7 +333,8 @@ def run_reviews(root, base_conf, trial_conf, state, reviewers, solved, quiet):
         verdict = review["verdict"]
         row = ([r for r in trial_rows(root, state["name"]) if r.get("kind") == "review"] or [{}])[-1]
         reviews.append({
-            "reviewer": name, "verdict": verdict, "tampered": tampered,
+            "reviewer": name, "runner": review.get("runner"), "model": review.get("model"), "verdict": verdict,
+            "tampered": tampered,
             "agree": ((verdict == "PASS") == solved) if verdict in ("PASS", "FAIL") else None,
             "minutes": round((row.get("seconds") or 0) / 60, 2), "cost": row.get("cost"), "tokens": row.get("tokens"),
         })
@@ -358,12 +358,10 @@ def run_trial(root, base_conf, suite, task, config, number, reviewers, score, qu
         record["note"] = "could not create the trial worktree: " + added.stderr.strip()
         return record
     try:
-        setup = cv(conf, "setup")
-        if setup:
-            res = run(setup, cwd=path)
-            if res.returncode != 0:
-                record["note"] = f"setup failed ({setup}): " + tail(res.stdout + res.stderr, 5)
-                return record
+        res, _ = work.run_setup(conf, path, name, quiet)
+        if res is not None and res.returncode != 0:
+            record["note"] = f"setup failed ({cv(conf, 'setup')}): " + tail(res.stdout + res.stderr, 5)
+            return record
         state = {
             "name": name, "title": task.get("title") or task["slug"], "branch": branch, "base": task["base_sha"],
             "base_sha": task["base_sha"], "worktree": str(path), "status": "created", "created": now(),
@@ -475,6 +473,12 @@ def cmd_run(root, conf, args):
             say(f"[{index}/{len(plan)}] {slug} with {config[0]} (trial {n})", args.quiet)
             record = run_trial(root, conf, suite, tasks[slug], config, n, suite["reviewers"], args.score, args.quiet)
             spent += record.get("total_minutes") or 0
+            if record.get("status") == "runner-unavailable":  # quota or login: every next trial would fail the same way
+                record["status"] = "error"
+                header["trials"].append(record)
+                header["stopped"] = f"a runner is unavailable ({record.get('note', '')[:200]}); {len(plan) - index} trial(s) not run"
+                say(f"Stopped: {header['stopped']}")
+                break
             header["trials"].append(record)
             write_json(out / "results.json", header)
             result = "solved" if record["solved"] else ("error: " + record.get("note", "") if record["status"] == "error" else "not solved")

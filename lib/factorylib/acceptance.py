@@ -152,15 +152,19 @@ def wanted(conf, task):
     return bool(re.search(r"acceptance|criteri|given\b.*\bwhen\b|\bdado\b|should\b|must\b", task, re.I | re.S))
 
 
-def prepare(root, conf, state, task, quiet=False):
-    """Write the sealed suite for a feature once. Returns the suite meta, or None when there is none."""
+def prepare(root, conf, state, task, quiet=False, retry=False):
+    """Write the sealed suite for a feature once. Returns the suite meta, or None when there is none.
+
+    retry: write it again when the last attempt failed for a reason outside the author (runner broken or unavailable)."""
     from . import work
 
     name = state["name"]
     existing = load_suite(root, name)
     if existing and existing.get("status") in ("active", "merged"):
         return existing
-    if existing and existing.get("status") in ("vacuous", "dropped", "blocked", "failed"):
+    retryable = ("failed", "unavailable") if retry else ()
+    if existing and existing.get("status") in ("vacuous", "dropped", "blocked", "failed", "unavailable") \
+            and existing.get("status") not in retryable:
         return None
     if not wanted(conf, task):
         return None
@@ -187,8 +191,7 @@ def prepare(root, conf, state, task, quiet=False):
         prompt_file = folder / f"{label}-acceptance.prompt.md"
         prompt_file.write_text(AUTHOR_PROMPT.format(task=task.strip(), folder=folder_name(name), contract=CONTRACT_FILE,
                                                     command=probe_cmd.replace("'{files}'", "{files}")))
-        runner = cv(conf, "runner_acceptance") or cv(conf, "runner_implement")
-        model = cv(conf, "model_acceptance")
+        runner, model, _ = work.resolve(root, conf, "acceptance")
         say(f"  [{name}] acceptance author with runner '{runner}'" + (f", model {model}" if model else ""), quiet)
         code, output, seconds, timed_out = work.run_logged(work.build_command(root, conf, runner, model, prompt_file),
                                                            scratch, folder / f"{label}-acceptance.log",
@@ -197,10 +200,21 @@ def prepare(root, conf, state, task, quiet=False):
         result = work.parse_result(text)
         log_run(root, {"kind": "acceptance-author", "feature": name, "runner": runner, "model": model, "rc": code,
                        "seconds": seconds, "result": result, "cost": cost, "tokens": tokens})
+        down = work.unavailable(text) if result is None and not timed_out else ""
+        if down:
+            save_suite(root, name, {"name": name, "status": "unavailable", "note": down,
+                                    "author": {"runner": runner, "model": model}})
+            say(f"  [{name}] the acceptance author runner '{runner}' is unavailable: {down}", False)
+            return None
         if code != 0 or result == "BLOCKED":
             why = "timed out" if timed_out else ("author reported BLOCKED" if result == "BLOCKED" else f"runner exited {code}")
-            save_suite(root, name, {"name": name, "status": "blocked" if result == "BLOCKED" else "failed", "note": why})
-            say(f"  [{name}] no sealed acceptance suite ({why}). Continuing with the gates only.", quiet)
+            save_suite(root, name, {"name": name, "status": "blocked" if result == "BLOCKED" else "failed", "note": why,
+                                    "author": {"runner": runner, "model": model}})
+            if result == "BLOCKED":
+                say(f"  [{name}] no sealed acceptance suite ({why}). Continuing with the gates only.", quiet)
+            else:  # a broken author is a factory problem: never silent, whatever quiet says
+                say(f"  [{name}] WARNING: the acceptance author failed ({why}, runner '{runner}'). There is NO sealed "
+                    f"acceptance suite for this feature. Check the runner: factory runners", False)
             return None
         # Collect what the author created. Edits to existing files are discarded.
         rows = git("status", "--porcelain", "--untracked-files=all", cwd=scratch).stdout.splitlines()

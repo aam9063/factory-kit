@@ -29,6 +29,18 @@ factory go <feature> --prompt "..."
 
 If anything fails, it stops where it is and tells you the state with `factory status`. Nothing past the failing step happens.
 
+### Statuses that are not about the code
+
+| Status | What happened | What to do |
+|---|---|---|
+| `runner-unavailable` | A runner could not work at all: quota ("You've hit your 5-hour limit"), rate limit or login. Nothing was opened as if reviewed or verified. | When it is back: `factory go <feature>`. It resumes at the stage that failed; a build that already passed on the same commit is not repeated. |
+| `acceptance-failed` | `acceptance = on` and the acceptance author failed (broken runner). | Fix the runner (`factory runners`), then `factory go <feature>`. With `acceptance = auto` the delivery goes on, the run prints a WARNING and the PR says the suite is **NOT AVAILABLE**. |
+| `worktree-broken` | The worktree is gone, is not a worktree, or HEAD is off the feature branch. `git worktree repair` was tried. No agent attempt was spent. | Fix it, or `factory abort <feature>` and `factory go <feature>`. |
+| `blocked-conflict` | Only with `factory ship --no-resolve` or after `conflict_retries`: `factory ship` resolves conflicts itself. | `factory ship <feature>`, or resolve by hand in the worktree. |
+
+A queue run stops starting items when one ends `runner-unavailable`, and the queue items always follow their
+features: a story you ship or approve by hand is updated in the queue too.
+
 ## Commands
 
 | Command | What it does |
@@ -104,6 +116,13 @@ Limits you should know:
 
 `runners.conf` maps a name to a shell command with placeholders (`{prompt_file}`, `{model}`, `{allowed_tools}`, `{disallowed_tools}`). The defaults for `claude`, `claude-review`, `codex` and `pi` are best guesses from the tools' documentation, **not verified** on your machine. Override any of them in `~/.factory/runners.conf` or `<project>/.factory/runners.conf`.
 
+The commands are POSIX shell (`$(cat {prompt_file})`). On Linux and macOS they run through `/bin/sh`; on Windows
+through Git Bash, found next to `git`, or the bash in `FACTORY_SHELL`. `factory runners` prints which shell is used and
+`factory check` fails on Windows when there is none: cmd.exe would hand the agents the literal text `$(cat ...)`.
+
+Which model each role gets is in `models.conf` and `factory runners` prints the table (see the README, "Who does
+what").
+
 A new runner is one line. It must read the prompt from `{prompt_file}`, work in the current directory, and exit non-zero on failure. The implementer must end with `RESULT: DONE|PARTIAL|BLOCKED`. The reviewer must end with `VERDICT: PASS|FAIL|NEEDS_HUMAN`.
 
 To use DeepSeek through Pi for implementation and Claude for review:
@@ -112,9 +131,11 @@ To use DeepSeek through Pi for implementation and Claude for review:
 runner_implement = pi
 model_implement = deepseek-v4-flash
 runner_review = claude-review
-model_review = claude-sonnet-5-5
-model_review_high = claude-opus-5-5
+model_review = claude-haiku-5-5
+model_review_high = claude-sonnet-5-5
 ```
+
+Leaving a `model_*` key empty is fine: `models.conf` fills it in. It never means "Opus" by accident any more.
 
 ## Where things are stored
 

@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """factory: Software Factory kit. See README.md and docs/. Python 3 standard library only."""
+import os
 import sys
 from pathlib import Path
+
+# Windows: run in Python's UTF-8 mode, so files, console output and child processes are UTF-8 instead of the
+# locale code page (cp1252), which crashes on the first character it cannot map.
+if os.name == "nt" and not sys.flags.utf8_mode and not os.environ.get("FACTORY_NO_UTF8_REEXEC"):
+    import subprocess
+
+    raise SystemExit(subprocess.call([sys.executable, "-X", "utf8", *sys.argv]))
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 

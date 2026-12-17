@@ -127,6 +127,7 @@ def build_parser():
     p = sub.add_parser("ship", help="gates, review, push, PR and (if allowed) merge into the integration branch")
     p.add_argument("name")
     p.add_argument("--no-merge", action="store_true")
+    p.add_argument("--no-resolve", action="store_true", help="stop at a conflict instead of letting the fix runner resolve it")
     project(p)
     p.set_defaults(fn=work.cmd_ship)
 

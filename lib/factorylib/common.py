@@ -62,6 +62,13 @@ DEFAULTS = {
     # planning stage: off | auto | always
     "plan": "off",
     "model_plan": "",
+    # who plans each feature and who turns a brief into a backlog (model: models.conf when empty)
+    "runner_plan": "claude",
+    "runner_orchestrate": "claude",
+    "model_orchestrate": "",
+    # conflict and red-CI fixes; empty runner: the implementer's
+    "runner_fix": "",
+    "model_fix": "",
     # tests must fail on the base code
     "test_red": "off",
     "test_red_cmd": "",
@@ -141,21 +148,80 @@ def is_on(conf, key):
     return cv(conf, key).lower() in ("on", "true", "yes", "1")
 
 
+WINDOWS = os.name == "nt"
+# Child output is decoded as UTF-8 everywhere. On Windows the locale codec (cp1252) would crash on the first
+# byte it cannot map, and the agent's work would be lost with it.
+TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
+
+
+UNAVAILABLE_RE = re.compile(
+    r"hit your [\w\s-]{0,30}limit|usage limit|rate[ -]?limit|quota (?:exceeded|reached)|exceeded your (?:current )?quota"
+    r"|insufficient (?:credit|balance|quota)|credit balance is too low|\boverloaded\b|not logged in|please run /?login"
+    r"|invalid api key|authentication (?:failed|error)|(?:api error|http)\W{0,3}(?:code\W{0,3})?(?:401|429|529)\b",
+    re.I)
+
+
+def unavailable(text):
+    """The line where a runner says it could not work at all (quota, rate limit, login), or ''.
+
+    Only meaningful when the role did not produce its expected answer: a working agent may well mention rate limits
+    in its normal output."""
+    lines = [l for l in (text or "").strip().splitlines() if l.strip()]
+    for line in reversed(lines[-8:]):  # a CLI that gives up says so at the end
+        if UNAVAILABLE_RE.search(line):
+            return line.strip()[:300]
+    return ""
+
+
+def posix_shell():
+    """The bash that runs the kit's shell commands on Windows: FACTORY_SHELL, Git for Windows' bash, or a bash on
+    PATH that is not WSL's launcher. None when there is none."""
+    forced = os.environ.get("FACTORY_SHELL", "").strip()
+    if forced:
+        return forced
+    found_git = shutil.which("git")
+    if found_git:
+        home = Path(found_git).resolve().parent.parent  # ...\Git\cmd\git.exe -> ...\Git
+        for candidate in (home / "bin" / "bash.exe", home / "usr" / "bin" / "bash.exe"):
+            if candidate.exists():
+                return str(candidate)
+    found = shutil.which("bash")
+    if found and "system32" not in found.lower():
+        return found
+    return None
+
+
+def shell_command(command):
+    """(args, shell) to run one shell command string.
+
+    runners.conf and the gates are POSIX shell ($(cat file), &&, quotes). On Linux and macOS that is /bin/sh. On
+    Windows cmd.exe would pass $(cat file) through as text, so the command goes through bash (Git Bash) instead.
+    FACTORY_SHELL forces a shell on any system."""
+    forced = os.environ.get("FACTORY_SHELL", "").strip()
+    if WINDOWS or forced:
+        bash = forced or posix_shell()
+        if bash:
+            return [bash, "-c", command], False
+    return command, True
+
+
+def shell_name():
+    args, shell = shell_command("true")
+    if not shell:
+        return args[0]
+    return "cmd.exe (no bash found: runners that use $(...) will not work)" if WINDOWS else "/bin/sh"
+
+
 def run(cmd, cwd=None, timeout=None, input_text=None, env=None):
-    return subprocess.run(
-        cmd,
-        cwd=cwd,
-        shell=isinstance(cmd, str),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        input=input_text,
-        env=env,
-    )
+    shell = False
+    if isinstance(cmd, str):
+        cmd, shell = shell_command(cmd)
+    return subprocess.run(cmd, cwd=cwd, shell=shell, capture_output=True, timeout=timeout, input=input_text, env=env,
+                          **TEXT)
 
 
 def git(*args, cwd=None, check=False):
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, **TEXT)
     if check and result.returncode != 0:
         raise FactoryError(f"git {' '.join(args)} failed: {result.stderr.strip() or result.stdout.strip()}")
     return result

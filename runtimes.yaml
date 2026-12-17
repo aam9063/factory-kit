@@ -1,6 +1,9 @@
-# Policy, not automation: it records which runtime you use for which kind of work.
-# You open the session in the chosen runtime; Gentle AI (ODD + RDD) gives the same
-# protocol on all of them. Fill subscription and model with what you actually have.
+# Policy in words: which runtime you use for which kind of work, and why.
+# The factory CLI does NOT read this file. What each headless role really runs comes from:
+#   factory.project.conf  runner_<role> and model_<role>, per project
+#   models.conf           default model per role and tool (kit; override in ~/.factory or <project>/.factory)
+# `factory runners` prints the resolved table. Keep this file in step with it.
+# You open interactive sessions in the chosen runtime; Gentle AI (ODD + RDD) gives the same protocol on all of them.
 # Check each provider's terms before using a subscription outside its official CLI.
 
 runtimes:
@@ -21,11 +24,17 @@ runtimes:
     provider: nan
     model: deepseek-v4-flash
 
-review:
-  default:
-    runtime: claude-code
-    subscription: Claude Pro
-    model: claude-sonnet-5-5
+# One model per role (same as models.conf for Claude, plus the NaN alternatives):
+roles:
+  orchestrate: claude-code / claude-opus-5-5        # brief to backlog, once per brief
+  plan:        claude-code / claude-opus-5-5        # one plan per feature
+  implement:   claude-code / claude-sonnet-5-5      # or pi-gentle-shell / deepseek-v4-flash (nan)
+  acceptance:  claude-code / claude-sonnet-5-5      # a different mind than the implementer
+  fix:         claude-code / claude-haiku-5-5       # conflicts and red CI; or pi / glm-5.3-flash (nan)
+  review:      claude-code / claude-haiku-5-5       # or pi / glm-5.3-flash (nan)
+  review_high: claude-code / claude-sonnet-5-5
+  verify:      claude-code / claude-haiku-5-5
+  score:       claude-code / claude-haiku-5-5       # or pi / glm-5.3-flash (nan)
 
 rules:
   - One owner (one session in one runtime) per feature document. Parallelism is across features, never inside one.

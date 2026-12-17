@@ -1,0 +1,22 @@
+#!/bin/sh
+# Pretend to be the Claude Code CLI. It records which --model each call got (none = the CLI default, which is
+# Opus), then answers like the role the prompt asks for by delegating to the other fakes.
+model=cli-default
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--model" ] && model="$arg"
+  prev="$arg"
+done
+prompt=$(mktemp)
+printf '%s\n' "$2" > "$prompt"
+here=$(dirname "$0")/..
+if grep -q "^LABEL: <one of" "$prompt"; then role=score; script=fake_score.sh
+elif grep -q "You are the planner" "$prompt"; then role=plan; script=fake_impl.sh
+elif grep -q "VERDICT: PASS" "$prompt"; then role=review; script=fake_review.sh
+else role=implement; script=fake_impl.sh
+fi
+echo "$role $model" >> "${FAKE_CLAUDE_LOG:-/dev/null}"
+sh "$here/$script" "$prompt"
+code=$?
+rm -f "$prompt"
+exit $code

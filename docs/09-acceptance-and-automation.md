@@ -87,6 +87,10 @@ the list of files to resolve. It finishes the merge with `git commit --no-edit`.
 up to `conflict_retries` (2) times. From then on the branch syncs by merge instead of rebase, so the resolved
 conflicts are not replayed.
 
+Since 0.11 `factory ship <feature>` does the same when the conflict appears outside a delivery, for example after you
+merged another PR because the trust gate asked you to. The conflict goes to the fix runner (`runner_fix`, Haiku with
+Claude). `factory ship <feature> --no-resolve` stops at the conflict as before.
+
 ## 4. CI failures and late gate failures
 
 - `ci_fix = on`: when the PR checks fail, the factory fetches the failed steps (`gh run view --log-failed`) and sends

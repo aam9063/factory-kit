@@ -45,7 +45,9 @@ Acceptance:
 - `after:` lists the stories that must be merged first. Only real dependencies, so independent stories run in parallel.
 - A new project starts with `setup` (skeleton, tests, lint, CI, factory commands); everything depends on it.
 - Unknown product decisions go to Open questions instead of being invented. `approve` refuses while there are open
-  questions, unless you pass `--allow-questions`.
+  questions, unless you pass `--allow-questions`. Mark an answered one as `- [x] ...`, `- ~~...~~` or
+  `- Settled: ...`, or move it to a `## Settled questions` section: neither blocks approval. Other `## ` sections that
+  are not epics (Decisions, Notes) are ignored with a warning.
 - It is your file: edit, reorder, split or delete stories before approving. `factory backlog` validates it (unique
   slugs, known dependencies, no cycles) and warns about L stories and missing acceptance criteria. Commit it.
 

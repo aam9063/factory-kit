@@ -1,10 +1,23 @@
 #!/usr/bin/env python3
 """Fake gh for the factory smoke test. Keeps state in $FAKE_GH_DIR and merges into the bare repo $FAKE_REMOTE."""
-import json, os, subprocess, sys, tempfile
+import fcntl, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
 state_dir = Path(os.environ["FAKE_GH_DIR"])
 state_dir.mkdir(exist_ok=True)
+# Parallel queue workers call gh at the same time: one call at a time, like one GitHub, and no half-written files.
+_lock = open(state_dir / ".lock", "w")
+fcntl.flock(_lock, fcntl.LOCK_EX)
+_write_text = Path.write_text
+
+
+def _atomic_write_text(self, data, *a, **k):
+    tmp = self.with_name(self.name + f".{os.getpid()}.tmp")
+    _write_text(tmp, data, *a, **k)
+    os.replace(tmp, self)
+
+
+Path.write_text = _atomic_write_text
 prs_file = state_dir / "prs.json"
 prs = json.loads(prs_file.read_text()) if prs_file.exists() else []
 args = sys.argv[1:]

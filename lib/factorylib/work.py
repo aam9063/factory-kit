@@ -15,9 +15,9 @@ from pathlib import Path
 from . import acceptance, board, lessons
 from .common import (
     FactoryError, all_states, cv, fdir, git, has, is_on, load_state, log_run, main_root, now, parse_usage, read_conf,
-    read_jsonl, run, run_dir, runs_log, save_state, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
+    TEXT, WINDOWS, read_flat, unavailable, read_jsonl, run, run_dir, runs_log, save_state, shell_command, say, slugify, stamp, tail, telemetry_dir, wait_seconds,
 )
-from .scaffold import load_runners
+from .scaffold import KIT, load_runners
 
 MAX_DIFF = 200_000
 BASE_ALLOWED = [
@@ -50,6 +50,52 @@ def commits_ahead(cwd, ref):
 
 def is_dirty(cwd):
     return bool(git("status", "--porcelain", cwd=cwd).stdout.strip())
+
+
+def dirty_files(cwd):
+    """Paths with uncommitted changes, tracked or untracked (ignored files excluded)."""
+    rows = git("status", "--porcelain", "--untracked-files=all", cwd=cwd).stdout.splitlines()
+    return [r[3:].split(" -> ")[-1].strip('"') for r in rows if len(r) > 3]
+
+
+def run_setup(conf, worktree, name, quiet=False):
+    """Run the setup command in a fresh worktree. Returns (result or None, note).
+
+    A setup must not change tracked files: npm install, for example, can rewrite package-lock.json, and the agents
+    would then start on a dirty tree. Tracked files it changed are restored, with a warning (npm ci avoids it)."""
+    setup_cmd = cv(conf, "setup")
+    if not setup_cmd:
+        return None, ""
+    res = run(setup_cmd, cwd=worktree)
+    if res.returncode != 0:
+        return res, ""
+    changed = git("diff", "--name-only", cwd=worktree).stdout.split()
+    untracked = [f for f in dirty_files(worktree) if f not in changed]
+    note = ""
+    if changed:
+        git("checkout", "--", *changed, cwd=worktree)
+        note = (f"setup ({setup_cmd}) changed tracked files ({', '.join(changed[:5])}); they were restored so the work "
+                f"starts on a clean tree. Use a setup that leaves tracked files alone (npm ci instead of npm install).")
+    if untracked:
+        note += (" " if note else "") + (f"setup created files git does not ignore ({', '.join(untracked[:5])}); add "
+                                         f"them to .gitignore, or the agents may commit them.")
+    if note:
+        say(f"  [{name}] WARNING: {note}", False)
+    return res, note
+
+
+def worktree_problem(state):
+    """Why the feature worktree cannot take an implement attempt, or ''. Checked before spending agent time."""
+    worktree = Path(state["worktree"])
+    if not worktree.exists():
+        return f"the worktree folder is gone ({worktree})"
+    top = git("rev-parse", "--show-toplevel", cwd=worktree)
+    if top.returncode != 0:
+        return "the folder is no longer a git worktree: " + (top.stderr.strip() or "git rev-parse failed")
+    head = git("symbolic-ref", "--quiet", "--short", "HEAD", cwd=worktree).stdout.strip()
+    if head != state["branch"]:
+        return f"HEAD is on {head or 'a detached commit'}, not on {state['branch']}"
+    return ""
 
 
 def base_ref(root, conf, base):
@@ -111,11 +157,11 @@ def create_feature(root, conf, name, base=None, setup=True, lock=None, title=Non
                 result = git("worktree", "add", str(worktree), branch, cwd=root)
             if result.returncode != 0:
                 raise FactoryError(f"could not create worktree: {result.stderr.strip()}")
-    setup_cmd = cv(conf, "setup")
-    if setup and setup_cmd:
-        res = run(setup_cmd, cwd=worktree)
-        if res.returncode != 0:
-            raise FactoryError(f"setup failed in worktree ({setup_cmd}):\n{tail(res.stdout + res.stderr, 15)}")
+    res, setup_note = run_setup(conf, worktree, slug) if setup else (None, "")
+    if res is not None and res.returncode != 0:
+        raise FactoryError(f"setup failed in worktree ({cv(conf, 'setup')}):\n{tail(res.stdout + res.stderr, 15)}")
+    if setup_note:
+        log_run(root, {"kind": "setup", "feature": slug, "note": setup_note[:500]})
     state = {
         "name": slug, "title": title or name, "branch": branch, "base": base, "worktree": str(worktree),
         "status": "created", "created": now(), "task": task or "", "issue": issue, "pr_url": None,
@@ -219,6 +265,70 @@ def disallowed_tools(conf, root=None):
     return tools
 
 
+# role: (runner key, model key, role it falls back to when its own runner key is empty)
+ROLES = {
+    "plan": ("runner_plan", "model_plan", "implement"),
+    "orchestrate": ("runner_orchestrate", "model_orchestrate", "plan"),
+    "implement": ("runner_implement", "model_implement", None),
+    "fix": ("runner_fix", "model_fix", "implement"),
+    "acceptance": ("runner_acceptance", "model_acceptance", "implement"),
+    "review": ("runner_review", "model_review", None),
+    "review_high": ("runner_review", "model_review_high", "review"),
+    "verify": ("runner_verify", "model_verify", None),
+    "score": ("runner_score", "model_score", None),
+}
+
+
+def kit_models(root):
+    models = {}
+    for path in (KIT / "models.conf", Path.home() / ".factory" / "models.conf", Path(root) / ".factory" / "models.conf"):
+        models.update(read_flat(path))
+    return models
+
+
+def runner_tool(root, runner):
+    """The binary a runner calls (claude, pi, codex...), skipping VAR=value prefixes."""
+    template = load_runners(root).get(runner, "")
+    for token in template.split():
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+            name = Path(token.strip("\"'")).name
+            return name[:-4] if name.lower().endswith(".exe") else name
+    return ""
+
+
+def resolve(root, conf, role, runner=None, model=None, base=None):
+    """(runner, model, source) for a role.
+
+    The model comes from, in order: what this call was given (a CLI flag or a queue item), model_<role> in
+    factory.project.conf ('default' means the tool's own default, on purpose), models.conf for the role and the
+    runner's tool, the fallback role's model when both use the same runner, and finally nothing (the tool's
+    default). A model is never borrowed from a role that runs another tool, so a Claude planner cannot receive
+    the model name of a Pi implementer. base = (runner, model) given to the fallback role (a feature's --runner).
+    """
+    runner_key, model_key, fallback = ROLES[role]
+    parent = None
+    if fallback:
+        given_runner, given_model = base or (None, None)
+        parent = resolve(root, conf, fallback, given_runner, given_model)
+    configured = cv(conf, runner_key) or (parent[0] if parent else "")
+    chosen = runner or configured
+    if model:
+        return chosen, ("" if model == "default" else model), "given"
+    # model_<role> belongs to the configured runner: a runner given for this call (--runner, a queue item) on another
+    # tool must not receive it
+    value = conf.get(model_key, "").strip() if chosen == configured else ""
+    if value == "default":
+        return chosen, "", "tool default"
+    if value:
+        return chosen, value, "project"
+    kit = kit_models(root).get(f"{role}.{runner_tool(root, chosen)}", "")
+    if kit:
+        return chosen, kit, "kit"
+    if parent and parent[0] == chosen and parent[1]:
+        return chosen, parent[1], f"as {fallback}"
+    return chosen, "", "tool default"
+
+
 def build_command(root, conf, runner, model, prompt_file):
     runners = load_runners(root)
     if runner not in runners:
@@ -226,8 +336,8 @@ def build_command(root, conf, runner, model, prompt_file):
     template = runners[runner]
     if not model:
         template = re.sub(r"\s*--model\s+\{model\}", "", template)
-    mapping = {
-        "prompt_file": shlex.quote(str(prompt_file)),
+    mapping = {  # bash on Windows reads C:/x/y.md fine, while backslashes would need escaping
+        "prompt_file": shlex.quote(Path(prompt_file).as_posix() if WINDOWS else str(prompt_file)),
         "model": shlex.quote(model) if model else "",
         "allowed_tools": shlex.quote(",".join(allowed_tools(conf))),
         "disallowed_tools": shlex.quote(",".join(disallowed_tools(conf, root))),
@@ -240,22 +350,27 @@ def run_logged(command, cwd, log_path, timeout, quiet=False):
     start = time.time()
     flag = {"timeout": False}
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    args, shell = shell_command(command)
     process = subprocess.Popen(
-        command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        args, shell=shell, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **TEXT,
+        start_new_session=not WINDOWS, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if WINDOWS else 0,
     )
 
     def kill():
         flag["timeout"] = True
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
+            if WINDOWS:  # no process groups: end the whole tree the agent started
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+            else:
+                os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, OSError):
             pass
 
     timer = threading.Timer(timeout, kill)
     timer.start()
     chunks = []
     try:
-        with open(log_path, "w") as log:
+        with open(log_path, "w", encoding="utf-8") as log:
             for line in process.stdout:
                 chunks.append(line)
                 log.write(line)
@@ -313,8 +428,10 @@ the evidence for each spec in its Log. If the plan turns out to be wrong, stop a
 
 
 def implement(root, conf, state, task, feedback="", runner=None, model=None, timeout=None, quiet=False):
-    runner = runner or cv(conf, "runner_implement")
-    model = model if model is not None else cv(conf, "model_implement")
+    if state.get("feedback_source") in ("conflict", "ci"):
+        runner, model, _ = resolve(root, conf, "fix", base=(runner, model))
+    else:
+        runner, model, _ = resolve(root, conf, "implement", runner, model)
     timeout = int(timeout or cv(conf, "timeout"))
     worktree = Path(state["worktree"])
     folder = run_dir(root, state["name"])
@@ -343,7 +460,9 @@ def implement(root, conf, state, task, feedback="", runner=None, model=None, tim
         "kind": "implement", "feature": state["name"], "runner": runner, "model": model, "rc": code,
         "seconds": seconds, "result": result, "ahead": ahead, "timed_out": timed_out, "cost": cost, "tokens": tokens,
     })
-    return {"rc": code, "result": result, "ahead": ahead, "dirty": dirty, "timed_out": timed_out, "output": output}
+    down = unavailable(text) if result is None and not timed_out else ""
+    return {"rc": code, "result": result, "ahead": ahead, "dirty": dirty, "timed_out": timed_out, "output": output,
+            "unavailable": down, "runner": runner}
 
 
 # ---------------------------------------------------------------- plan
@@ -376,8 +495,7 @@ data migrations or deletion, public API contracts, security, infrastructure, or 
 
 
 def plan_feature(root, conf, state, task, quiet=False):
-    runner = cv(conf, "runner_implement")
-    model = cv(conf, "model_plan") or cv(conf, "model_implement")
+    runner, model, _ = resolve(root, conf, "plan")
     worktree = Path(state["worktree"])
     folder = run_dir(root, state["name"])
     label = stamp()
@@ -394,12 +512,28 @@ def plan_feature(root, conf, state, task, quiet=False):
     size = (re.findall(r"^\s*PLAN_SIZE:\s*(small|medium|large)\b", text, re.M | re.I) or ["large"])[-1].lower()
     risk = (re.findall(r"^\s*PLAN_RISK:\s*(low|high)\b", text, re.M | re.I) or ["high"])[-1].lower()
     doc = f"odd/tasks/{state['name']}.md"
-    ok = code == 0 and (worktree / doc).exists() and not is_dirty(worktree)
+    why = ""
+    if timed_out:
+        why = "the planner timed out"
+    elif code:
+        why = f"the planner exited {code}"
+    elif not (worktree / doc).exists():
+        why = f"the planner did not write {doc}"
+    elif git("ls-files", "--error-unmatch", doc, cwd=worktree).returncode != 0 or \
+            git("status", "--porcelain", "--", doc, cwd=worktree).stdout.strip():
+        why = f"{doc} was written but not committed"
+    leftovers = [f for f in dirty_files(worktree) if f != doc] if not why else []
+    if leftovers:  # a planner only writes the plan: anything else is discarded, not a reason to fail
+        git("checkout", "--", ".", cwd=worktree)
+        git("clean", "-fdq", cwd=worktree)
+        say(f"  [{state['name']}] the planner left changes outside the plan ({', '.join(leftovers[:5])}); discarded", False)
+    down = unavailable(text) if why and not timed_out else ""
+    ok = not why
     log_run(root, {"kind": "plan", "feature": state["name"], "runner": runner, "model": model, "rc": code,
-                   "seconds": seconds, "size": size, "risk": risk, "ok": ok, "cost": cost, "tokens": tokens})
+                   "seconds": seconds, "size": size, "risk": risk, "ok": ok, "cost": cost, "tokens": tokens,
+                   "why": why or None, "discarded": leftovers or None})
     if not ok:
-        why = "timed out" if timed_out else ("runner failed" if code else f"{doc} missing or not committed")
-        return {"ok": False, "reason": why}
+        return {"ok": False, "reason": why, "unavailable": down, "runner": runner}
     return {"ok": True, "size": size, "risk": risk, "doc": doc}
 
 
@@ -523,18 +657,23 @@ def verify_feature(root, conf, state, task, quiet=False):
         branch=state["branch"], base=state["base"], task=task.strip()[:4000],
         files="\n".join(f"- {f}" for f in files[:60]) or "(none)",
         start=cv(conf, "verify_start") or "Not configured. Use the project's README and package scripts to find out."))
-    runner, model = cv(conf, "runner_verify"), cv(conf, "model_verify")
+    runner, model, _ = resolve(root, conf, "verify")
     command = build_command(root, conf, runner, model, prompt_file)
     say(f"  [{state['name']}] verify with agent '{runner}'", quiet)
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-verify.md", timeout, quiet)
     text, cost, tokens = parse_usage(output)
     found = re.findall(r"^\s*VERIFY:\s*(PASS|FAIL|SKIPPED)\b", text, re.M | re.I)
     verdict = found[-1].upper() if found and code == 0 else "SKIPPED"
+    down = unavailable(text) if not found and not timed_out else ""
+    if down:
+        verdict = "UNAVAILABLE"
     log_run(root, {"kind": "verify", "feature": state["name"], "mode": "agent", "runner": runner, "model": model, "rc": code,
                    "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens})
     if is_dirty(worktree):  # the verifier must not leave anything behind for the next commit
         git("checkout", "--", ".", cwd=worktree)
         git("clean", "-fdq", cwd=worktree)
+    if down:
+        return {"ok": False, "status": "unavailable", "note": down, "runner": runner}
     if verdict == "FAIL":
         return {"ok": False, "status": "failed", "note": "the verifier found problems in the running app", "detail": tail(text, 60)}
     note = "verifier passed" if verdict == "PASS" else ("verifier could not run the app" if not timed_out else "verifier timed out")
@@ -592,6 +731,16 @@ def cmd_gates(args):
 
 # ---------------------------------------------------------------- build loop
 
+def runner_unavailable(root, state, role, runner, line):
+    """A runner that cannot work (quota, rate limit, login) is not a code problem and not a question for a human."""
+    note = (f"the {role} runner '{runner}' is unavailable: {line}. Nothing is lost: when it is back, resume with: "
+            f"factory go {state['name']}")
+    state.update(status="runner-unavailable", note=note, unavailable={"role": role, "runner": runner, "line": line})
+    save_state(root, state["name"], state)
+    log_run(root, {"kind": "unavailable", "feature": state["name"], "role": role, "runner": runner, "line": line})
+    return False
+
+
 def build_feature(root, conf, state, task, feedback="", runner=None, model=None, attempts=None, timeout=None, quiet=False):
     """Implement, run the gates, and feed failures back to the implementer within the failure budget."""
     attempts = int(attempts or cv(conf, "max_attempts"))
@@ -602,10 +751,23 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
             state.update(status="over-budget", note=over)
             save_state(root, state["name"], state)
             return False
+        broken = worktree_problem(state)
+        if broken:  # try git's own repair once, then stop before an agent spends an attempt on it
+            git("worktree", "repair", str(worktree), cwd=root)
+            broken = worktree_problem(state)
+            if not broken and cv(conf, "setup"):
+                run_setup(conf, worktree, state["name"], quiet)
+        if broken:
+            state.update(status="worktree-broken", note=f"{broken}. No agent attempt was spent. Fix it, or start "
+                                                        f"again with: factory abort {state['name']} and factory go {state['name']}")
+            save_state(root, state["name"], state)
+            return False
         state["status"] = "implementing"
         state["attempts"] = state.get("attempts", 0) + 1
         save_state(root, state["name"], state)
         outcome = implement(root, conf, state, task, feedback, runner, model, timeout, quiet)
+        if outcome["unavailable"]:
+            return runner_unavailable(root, state, "implementer", outcome["runner"], outcome["unavailable"])
         if outcome["rc"] != 0:
             reason = "timed out" if outcome["timed_out"] else f"runner exited {outcome['rc']}"
             state.update(status="failed", note=f"implement attempt {attempt}: {reason}")
@@ -647,13 +809,16 @@ def build_feature(root, conf, state, task, feedback="", runner=None, model=None,
                     sources.append("acceptance")
         if not problems:
             verified = verify_feature(root, conf, state, task, quiet)
+            if verified is not None and verified["status"] == "unavailable":
+                return runner_unavailable(root, state, "verifier", verified["runner"], verified["note"])
             if verified is not None:
                 state["verify"] = {k: verified[k] for k in ("ok", "status", "note")}
                 if not verified["ok"]:
                     sources.append("verify")
                     problems.append("Runtime verification failed: " + verified["note"] + ".\n\n" + verified.get("detail", ""))
         if not problems:
-            state.update(status="implemented", gates=results, note=f"implemented in {attempt} attempt(s)")
+            state.update(status="implemented", gates=results, note=f"implemented in {attempt} attempt(s)",
+                         built=git("rev-parse", "HEAD", cwd=worktree).stdout.strip())
             save_state(root, state["name"], state)
             return True
         feedback = f"Attempt {attempt} of {attempts} did not pass.\n\n" + "\n\n".join(problems)
@@ -721,9 +886,7 @@ def compose_review_prompt(state, bref, results):
 
 
 def review_feature(root, conf, state, bref, results, high=False, runner=None, model=None, quiet=False):
-    runner = runner or cv(conf, "runner_review")
-    if model is None:
-        model = (cv(conf, "model_review_high") or cv(conf, "model_review")) if high else cv(conf, "model_review")
+    runner, model, _ = resolve(root, conf, "review_high" if high else "review", runner, model)
     worktree = Path(state["worktree"])
     folder = run_dir(root, state["name"])
     label = stamp()
@@ -734,10 +897,13 @@ def review_feature(root, conf, state, bref, results, high=False, runner=None, mo
     code, output, seconds, timed_out = run_logged(command, worktree, folder / f"{label}-review.md", int(cv(conf, "timeout")), True)
     text, cost, tokens = parse_usage(output)
     verdict = parse_verdict(text) if code == 0 else "NEEDS_HUMAN"
+    down = unavailable(text) if not re.search(r"^\s*VERDICT:", text, re.M) and not timed_out else ""
+    if down:
+        verdict = "UNAVAILABLE"
     head = git("rev-parse", "HEAD", cwd=worktree).stdout.strip()
     log_run(root, {"kind": "review", "feature": state["name"], "runner": runner, "model": model, "rc": code,
                    "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens})
-    return {"verdict": verdict, "text": text, "sha": head, "model": model, "runner": runner}
+    return {"verdict": verdict, "text": text, "sha": head, "model": model, "runner": runner, "unavailable": down}
 
 
 # ---------------------------------------------------------------- RDD
@@ -777,8 +943,13 @@ def compose_pr(root, conf, state, results, review, risk, bref):
     fm = conf.get("feature_map", "docs/feature-map.md")
     docs = [c for c in changed if c.startswith("odd/tasks/")]
     constraint = any("Proposed constraint" in (Path(worktree) / d).read_text() for d in docs if (Path(worktree) / d).exists())
-    first = (state.get("task") or state.get("title")).strip().splitlines()[0][:72]
-    title = first if re.match(r"^[a-z]+(\([^)]+\))?!?: ", first) else f"feat: {first}"
+    named = (state.get("title") or "").strip()
+    if named and named != state["name"]:  # a story or queue item: its own title, so the PR list tells them apart
+        named = named.splitlines()[0]
+        title = (named if re.match(r"^[a-z]+(\([^)]+\))?!?: ", named) else f"feat({state['name']}): {named}")[:72]
+    else:
+        first = (state.get("task") or state.get("title")).strip().splitlines()[0][:72]
+        title = first if re.match(r"^[a-z]+(\([^)]+\))?!?: ", first) else f"feat: {first}"
     risk_line = "RDD not used" if risk is None else (
         "RDD assessment failed (treated as high risk)" if risk["due"] is None else
         ("high risk" if risk["due"] else "not high risk") + (f" ({risk['reason']})" if risk["reason"] else ""))
@@ -786,10 +957,14 @@ def compose_pr(root, conf, state, results, review, risk, bref):
     red_line = "not checked (test_red = off)" if not red else f"{red['status']}: {red['note']}"
     verified = state.get("verify")
     verify_line = "not configured" if not verified else f"{verified['status']}: {verified['note']}"
+    if verified and verified.get("status") == "skipped":
+        verify_line = f"**SKIPPED**: {verified['note']}. Nobody used the running app for this change."
     acc = state.get("acceptance")
     suite = acceptance.load_suite(root, state["name"]) or {}
     acceptance_line = ("no sealed suite" + (f" ({suite.get('status')}: {suite.get('note')})" if suite.get("note") else "")
                        if not acc else f"own suite {acc.get('own') or 'none'}, regression {acc.get('regression') or 'none'}")
+    if not acc and suite.get("status") in ("failed", "unavailable"):
+        acceptance_line = f"**NOT AVAILABLE**: the acceptance author failed ({suite.get('note')}). Only the gates checked this."
     risky = state.get("risky") or []
     risky_line = "none" if not risky else ", ".join(risky[:10]) + " (waits for you)"
     found = board.overlaps(root, conf, state["name"], changed)
@@ -917,10 +1092,12 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
         if state.get("sync") == "merge":  # the branch has a merge commit: rebasing would replay the conflicts
             if git("merge", "--no-edit", bref, cwd=worktree).returncode != 0:
                 git("merge", "--abort", cwd=worktree)
-                return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Resolve them in {worktree} and run ship again.")
+                return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Run factory ship {state['name']} (the fix "
+                                                              f"runner resolves them) or resolve them in {worktree}.")
         elif git("rebase", bref, cwd=worktree).returncode != 0:
             git("rebase", "--abort", cwd=worktree)
-            return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Resolve them in {worktree} and run ship again.")
+            return finish(root, state, "blocked-conflict", f"conflicts with {bref}. Run factory ship {state['name']} (the fix "
+                                                          f"runner resolves them) or resolve them in {worktree}.")
     if commits_ahead(worktree, bref) == 0:
         raise FactoryError("no commits to ship on this branch")
 
@@ -946,6 +1123,9 @@ def ship_feature(root, conf, name, merge=True, quiet=False):
             state["review"] = {k: review[k] for k in ("verdict", "sha", "model", "runner")}
             state["review_text"] = review["text"][-6000:]
             save_state(root, state["name"], state)
+        if review["verdict"] == "UNAVAILABLE":
+            runner_unavailable(root, state, "reviewer", review["runner"], review["unavailable"])
+            return finish(root, state, "runner-unavailable", state["note"] + " No PR was opened as if it had been reviewed.")
         if review["verdict"] == "FAIL":
             return finish(root, state, "review-failed", review["text"][-6000:])
         if review["verdict"] == "NEEDS_HUMAN":
@@ -1058,6 +1238,9 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
             state["status"] = "planning"
             save_state(root, state["name"], state)
             planned = plan_feature(root, conf, state, task, quiet)
+            if not planned["ok"] and planned.get("unavailable"):
+                runner_unavailable(root, state, "planner", planned["runner"], planned["unavailable"])
+                return {"status": "runner-unavailable", "message": state["note"], "pr_url": state.get("pr_url")}
             if not planned["ok"]:
                 return stop("failed", "planning failed: " + planned["reason"])
             state["plan"] = {k: planned[k] for k in ("size", "risk", "doc")}
@@ -1066,6 +1249,10 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
             approved = None
             if mode != "always" and plan["risk"] == "low" and cv(conf, "plan_approval") == "agent":
                 approved = review_plan(root, conf, state, task, quiet)
+            review = state.get("plan_review") or {}
+            if not approved and review.get("verdict") == "UNAVAILABLE":
+                runner_unavailable(root, state, "plan reviewer", review.get("runner"), review.get("unavailable"))
+                return {"status": "runner-unavailable", "message": state["note"], "pr_url": state.get("pr_url")}
             if not approved:
                 return stop("plan-review", f"plan ready for review ({plan['size']}, {plan['risk']} risk): "
                             f"{state['worktree']}/{plan['doc']}. Edit it if needed, then run: factory approve {state['name']} --run")
@@ -1074,10 +1261,21 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
             state["plan_approved"] = "auto (small, low risk)"
         save_state(root, state["name"], state)
 
-    if not acceptance.load_suite(root, state["name"]):
+    suite = acceptance.load_suite(root, state["name"]) or {}
+    required = cv(conf, "acceptance").lower() in ("on", "always", "true", "yes", "1")
+    if not suite or (suite.get("status") == "failed" and required) or suite.get("status") == "unavailable":
         state["status"] = "acceptance"
         save_state(root, state["name"], state)
-        acceptance.prepare(root, conf, state, task, quiet)
+        acceptance.prepare(root, conf, state, task, quiet, retry=bool(suite))
+        suite = acceptance.load_suite(root, state["name"]) or {}
+        if suite.get("status") == "unavailable":
+            author = suite.get("author") or {}
+            runner_unavailable(root, state, "acceptance author", author.get("runner"), suite.get("note"))
+            return {"status": "runner-unavailable", "message": state["note"], "pr_url": state.get("pr_url")}
+        if required and suite.get("status") == "failed":
+            return stop("acceptance-failed", f"the sealed acceptance suite could not be written ({suite.get('note')}), and "
+                                             f"acceptance = on requires one. Fix the runner (factory runners), then run: "
+                                             f"factory go {state['name']}")
 
     feedback = ""
     cycles = int(cv(conf, "max_review_cycles"))
@@ -1086,7 +1284,10 @@ def _deliver(root, conf, state, task, merge, runner, model, attempts, timeout, q
     while True:
         state["review_cycles"] = cycle
         save_state(root, state["name"], state)
-        if not build_feature(root, conf, state, task, feedback, runner, model, attempts, timeout, quiet):
+        head = git("rev-parse", "HEAD", cwd=state["worktree"]).stdout.strip() if Path(state["worktree"]).exists() else ""
+        if not feedback and state.get("built") and state["built"] == head:
+            say(f"  [{state['name']}] already built and checked at {head[:12]}: continuing with review and ship", quiet)
+        elif not build_feature(root, conf, state, task, feedback, runner, model, attempts, timeout, quiet):
             return {"status": state["status"], "message": state.get("note", ""), "pr_url": state.get("pr_url")}
         over = budget_problem(root, conf, state)
         if over:
@@ -1178,15 +1379,18 @@ def review_plan(root, conf, state, task, quiet=False):
     label = stamp()
     prompt_file = folder / f"{label}-plan-review.prompt.md"
     prompt_file.write_text(PLAN_REVIEW_PROMPT + f"\n## Task\n\n{task.strip()[:8000]}\n\n## Plan\n\n{doc.read_text()[:30000]}\n")
-    runner, model = cv(conf, "runner_review"), cv(conf, "model_review")
+    runner, model, _ = resolve(root, conf, "review")
     say(f"  [{state['name']}] plan review with runner '{runner}'", quiet)
     code, output, seconds, _ = run_logged(build_command(root, conf, runner, model, prompt_file), worktree,
                                           folder / f"{label}-plan-review.md", int(cv(conf, "timeout")), True)
     text, cost, tokens = parse_usage(output)
     verdict = parse_verdict(text) if code == 0 else "NEEDS_HUMAN"
+    down = unavailable(text) if not re.search(r"^\s*VERDICT:", text, re.M) else ""
+    if down:
+        verdict = "UNAVAILABLE"
     log_run(root, {"kind": "review", "feature": state["name"], "runner": runner, "model": model, "rc": code,
                    "seconds": seconds, "verdict": verdict, "cost": cost, "tokens": tokens, "stage": "plan"})
-    state["plan_review"] = {"verdict": verdict, "text": text[-3000:]}
+    state["plan_review"] = {"verdict": verdict, "text": text[-3000:], "runner": runner, "unavailable": down}
     save_state(root, state["name"], state)
     return f"agent ({runner})" if verdict == "PASS" else None
 
@@ -1218,7 +1422,8 @@ def record_delivery(root, conf, name, outcome, start, quiet=False):
         pass
     try:
         from .measure import run_scorers
-        run_scorers(root, conf, state, outcome["status"], quiet=quiet)
+        if implements:  # nothing was built (planning failed, setup failed): nothing to grade
+            run_scorers(root, conf, state, outcome["status"], quiet=quiet)
     except Exception as error:  # scoring is advisory
         say(f"  [{name}] scoring skipped: {type(error).__name__}: {error}", quiet)
 
@@ -1272,7 +1477,8 @@ def cmd_review(args):
 
 
 EXIT_OK = {"merged", "pr-open", "ready"}
-EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked", "plan-review", "over-budget"}
+EXIT_HUMAN = {"needs-human", "blocked-conflict", "blocked", "plan-review", "over-budget", "acceptance-failed",
+              "worktree-broken", "runner-unavailable"}
 
 
 def report(outcome):
@@ -1286,10 +1492,47 @@ def report(outcome):
     raise SystemExit(2 if outcome["status"] in EXIT_HUMAN else 1)
 
 
+def ship_resolving(root, conf, name, merge=True, quiet=False):
+    """Ship, and when the branch conflicts with its base, let the fix runner resolve it, as the delivery loop does.
+
+    Someone merging another PR (the trust gate asks you to) is the usual reason: that must not turn into a manual
+    merge."""
+    outcome = ship_feature(root, conf, name, merge=merge, quiet=quiet)
+    tries, limit = 0, int(cv(conf, "conflict_retries") or 0)
+    while outcome["status"] == "blocked-conflict" and tries < limit:
+        tries += 1
+        state = load_state(root, slugify(name))
+        feedback = start_conflict_merge(root, conf, state)
+        if not feedback:
+            break
+        state["feedback_source"] = "conflict"
+        state["conflicts"] = state.get("conflicts", 0) + 1
+        save_state(root, state["name"], state)
+        say(f"  [{state['name']}] conflict with {state['base']}: the fix runner resolves it ({tries} of {limit})", quiet)
+        if not build_feature(root, conf, state, state.get("task") or "", feedback, quiet=quiet):
+            state = load_state(root, state["name"]) or state
+            return {"status": state["status"], "message": state.get("note", ""), "pr_url": state.get("pr_url")}
+        outcome = ship_feature(root, conf, name, merge=merge, quiet=quiet)
+    return outcome
+
+
+def _reconcile_queue(root):
+    try:
+        from .queue import reconcile
+        reconcile(root)
+    except Exception:  # the queue is bookkeeping: never let it hide a delivery result
+        pass
+
+
 def cmd_ship(args):
     root = main_root(args.project)
     conf = read_conf(root)
-    report(ship_feature(root, conf, args.name, merge=not args.no_merge))
+    if args.no_resolve:
+        outcome = ship_feature(root, conf, args.name, merge=not args.no_merge)
+    else:
+        outcome = ship_resolving(root, conf, args.name, merge=not args.no_merge)
+    _reconcile_queue(root)
+    report(outcome)
 
 
 def cmd_go(args):
@@ -1299,6 +1542,7 @@ def cmd_go(args):
     task = read_task(args, existing)
     outcome = deliver(root, conf, args.name, task, merge=not args.no_merge, runner=args.runner, model=args.model,
                       attempts=args.attempts, timeout=args.timeout, quiet=args.quiet, base=args.base)
+    _reconcile_queue(root)
     report(outcome)
 
 
@@ -1319,7 +1563,10 @@ def cmd_approve(args):
     save_state(root, state["name"], state)
     print(f"Plan for '{state['name']}' approved.")
     if args.run:
-        report(deliver(root, conf, state["name"], state["task"], merge=not args.no_merge, quiet=args.quiet))
+        outcome = deliver(root, conf, state["name"], state["task"], merge=not args.no_merge, quiet=args.quiet)
+        _reconcile_queue(root)
+        report(outcome)
+    _reconcile_queue(root)
     print(f"Next: factory go {state['name']}")
 
 

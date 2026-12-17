@@ -48,6 +48,34 @@ def add_item(root, title, prompt, runner=None, model=None, issue=None, feature=N
     return item
 
 
+def reconcile(root):
+    """Bring queue items in line with the features they deliver.
+
+    factory go, approve --run and ship change a feature without touching its queue item. Without this, a later
+    queue run would deliver a shipped feature again, or a story would stay blocked after its plan was approved."""
+    states = {s["name"]: s for s in all_states(root)}
+    changed = []
+    for item in list_items(root):
+        state = states.get(item["feature"])
+        if item["status"] == "running" or not state:
+            continue
+        status = state.get("status")
+        new = None
+        if status in work.EXIT_OK and item["status"] != "done":
+            new = "done"
+        elif status == "approved" and item["status"] in ("blocked", "failed"):
+            new = "queued"  # plan approved without --run: the queue may deliver it now
+        elif status == "plan-review" and item["status"] == "queued":
+            new = "blocked"
+        if new:
+            item["status"] = new
+            item["result"] = status + (f" {state['pr_url']}" if state.get("pr_url") else "")
+            item["message"] = f"updated from the feature state ({status})"
+            save_item(root, item, render=False)
+            changed.append(item)
+    return changed
+
+
 def waiting_for(item, states):
     """Dependencies of a queue item that are not merged into the integration branch yet."""
     return [d for d in item.get("after") or [] if (states.get(d) or {}).get("status") != "merged"]
@@ -74,6 +102,7 @@ def run_queue(root, conf, parallel=1, limit=None, quiet=True):
         return []
     lock = threading.Lock()
     results, running, started = [], {}, 0
+    down = {}  # a runner out of quota fails every item the same way: stop starting new ones
 
     def worker(item):
         print(f"start   {item['id']}", flush=True)
@@ -87,6 +116,8 @@ def run_queue(root, conf, parallel=1, limit=None, quiet=True):
         except Exception as error:  # keep one bad item from killing the whole queue
             outcome = {"status": "error", "message": f"{type(error).__name__}: {error}", "pr_url": None}
         status = outcome["status"]
+        if status == "runner-unavailable":
+            down["why"] = outcome.get("message", "")
         item["status"] = "done" if status in work.EXIT_OK else ("blocked" if status in work.EXIT_HUMAN else "failed")
         item["result"] = status + (f" {outcome['pr_url']}" if outcome.get("pr_url") else "")
         item["message"] = (outcome.get("message") or "")[:1500]
@@ -98,6 +129,9 @@ def run_queue(root, conf, parallel=1, limit=None, quiet=True):
     with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
         while True:
             can_start = not stop_requested(root) and (limit is None or started < limit)
+            if can_start and down:
+                print(f"stop    a runner is unavailable, no new items start: {down['why'][:300]}", flush=True)
+                can_start = False
             if can_start:
                 over = work.budget_problem(root, conf)
                 if over:
@@ -160,6 +194,7 @@ def cmd_queue(args):
         item = add_item(root, args.title, prompt, runner=args.runner, model=args.model, after=after)
         print(f"Queued {item['id']}")
     elif args.action == "list":
+        reconcile(root)
         items = list_items(root)
         if not items:
             print("Queue is empty.")

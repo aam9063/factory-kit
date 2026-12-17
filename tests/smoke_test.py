@@ -53,7 +53,8 @@ class Env:
         conf = {
             "name": "demo", "integration_branch": "dev",
             "test": 'grep -q good "$(basename "$PWD")".txt || test "$(basename "$PWD")" = proj',
-            "gates": "test", "runner_implement": "fake", "runner_review": "fake-review", "max_attempts": "3",
+            "gates": "test", "runner_implement": "fake", "runner_plan": "fake", "runner_orchestrate": "fake",
+            "runner_review": "fake-review", "max_attempts": "3",
             "ci_wait": "on", "runner_score": "fake-score", "trust_gate": "off",
             "acceptance_cmd": 'for f in {files}; do sh "$f" || exit 1; done',
         }
@@ -891,6 +892,295 @@ check("report shows the scorer columns", "efficiency" in r.stdout and "0.80" in 
 check("scoring stays out of project telemetry", len(e.runs()) == runs_before)
 r = e.factory("bench", "report", "nosuite")
 check("report on an unknown suite fails clearly", r.returncode != 0 and "nosuite" in r.stderr, r.stderr)
+e.cleanup()
+
+scenario("OO. model routing: every role gets its own model, never the Claude CLI default by accident")
+e = Env("oo", {"runner_implement": "fake", "model_implement": "deepseek-v4-flash", "runner_plan": "claude",
+               "runner_orchestrate": "claude", "runner_review": "claude-review", "runner_score": "claude-review",
+               "plan": "auto", "scoring": "on"})
+claude_log = e.tmp / "claude-calls.log"
+cenv = {"PATH": f"{FAKES}/claude-bin:{e.env['PATH']}", "FAKE_CLAUDE_LOG": str(claude_log)}
+
+
+def role_table(stdout):
+    found = {}
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] in ("plan", "orchestrate", "implement", "fix", "acceptance", "review",
+                                            "review_high", "verify", "score"):
+            found[parts[0]] = (parts[1], parts[2], " ".join(parts[3:]))
+    return found
+
+
+r = e.factory("runners", env=cenv)
+roles = role_table(r.stdout)
+check("runners shows the resolved model of every role", len(roles) == 9, r.stdout)
+check("plan: Claude with Opus (kit default), not the implementer's model", roles.get("plan", ())[:2] == ("claude", "claude-opus-5-5"), str(roles))
+check("implement: the project's runner and model", roles.get("implement", ())[:3] == ("fake", "deepseek-v4-flash", "project"), str(roles))
+check("review: Haiku, high-risk review: Sonnet", roles.get("review", ())[1:2] == ("claude-haiku-5-5",)
+      and roles.get("review_high", ())[1:2] == ("claude-sonnet-5-5",), str(roles))
+check("score and verify: Haiku", roles.get("score", ())[1:2] == ("claude-haiku-5-5",) and roles.get("verify", ())[1:2] == ("claude-haiku-5-5",), str(roles))
+check("fix and acceptance follow the implementer's runner and model", roles.get("fix", ())[:2] == ("fake", "deepseek-v4-flash")
+      and roles.get("acceptance", ())[:2] == ("fake", "deepseek-v4-flash"), str(roles))
+r = e.factory("go", "alpha", "--prompt", "add alpha", "--quiet", env=cenv)
+check("delivery with Claude planner, reviewer and scorer exits 0", r.returncode == 0, r.stdout + r.stderr)
+calls = claude_log.read_text().split("\n") if claude_log.exists() else []
+check("the Claude CLI was never left on its default model", calls and not any("cli-default" in c for c in calls), str(calls))
+check("Claude calls: plan on Opus, review and scores on Haiku",
+      "plan claude-opus-5-5" in calls and "review claude-haiku-5-5" in calls and "score claude-haiku-5-5" in calls, str(calls))
+by_kind = {}
+for x in e.runs():
+    by_kind.setdefault(x["kind"], set()).add((x.get("runner"), x.get("model")))
+check("telemetry records the model each role really used",
+      by_kind.get("plan") == {("claude", "claude-opus-5-5")} and by_kind.get("implement") == {("fake", "deepseek-v4-flash")}
+      and by_kind.get("review") == {("claude-review", "claude-haiku-5-5")} and by_kind.get("score") == {("claude-review", "claude-haiku-5-5")},
+      str(by_kind))
+e.set_conf({"model_review": "default", "runner_fix": "claude"})
+(e.project / ".factory" / "models.conf").write_text("review_high.claude = claude-opus-5-5\nplan.claude =\n")
+r = e.factory("runners", env=cenv)
+roles = role_table(r.stdout)
+check("model_review = default means the tool's own default, on purpose", roles.get("review", ())[1:] == ("(cli", "default) tool default")
+      or roles.get("review", ())[2] == "tool default", str(roles))
+check("a project models.conf overrides the kit", roles.get("review_high", ())[1] == "claude-opus-5-5", str(roles))
+check("a Claude planner never inherits a non-Claude implementer model", roles.get("plan", ())[1] != "deepseek-v4-flash", str(roles))
+check("runner_fix = claude: quick fixes on Haiku", roles.get("fix", ())[:2] == ("claude", "claude-haiku-5-5"), str(roles))
+r = e.factory("check", str(e.project), env=cenv)
+check("check warns when a Claude role runs on the CLI default", "review runs claude on the CLI's default model" in r.stdout, r.stdout)
+check("check warns for the planner left without a model too", "plan runs claude on the CLI's default model" in r.stdout, r.stdout)
+
+scenario("PP. no scoring for a delivery that never implemented anything")
+e = Env("pp", {"plan": "auto", "runner_plan": "nope-planner", "scoring": "on"})
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write("nope-planner = sh -c 'exit 1' {prompt_file}\n")
+r = e.factory("go", "beta", "--prompt", "add beta", "--quiet")
+kinds = [x["kind"] for x in e.runs()]
+check("planning failed", r.returncode != 0 and "plan" in kinds, r.stdout + r.stderr)
+check("no scorer ran on it", "score" not in kinds, str(kinds))
+e.cleanup()
+
+scenario("QQ. Windows-proofing: undecodable output, POSIX shell, a broken acceptance author is never silent")
+e = Env("qq")
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write(f"fake-bytes = printf '\\235 caf\\303\\251 \\342\\200\\235\\n'; sh {FAKES}/fake_impl.sh {{prompt_file}}\n"
+                 "broken = sh -c 'exit 1' {prompt_file}\n")
+e.set_conf({"runner_implement": "fake-bytes"})
+r = e.factory("go", "qbytes", "--prompt", "add qbytes", "--quiet")
+check("output with bytes that are not UTF-8 does not crash the run", r.returncode == 0 and "Traceback" not in r.stderr, r.stdout + r.stderr)
+e.set_conf({"runner_implement": "fake"})
+probe = e.tmp / "probe.md"
+probe.write_text("expanded-prompt")
+code = ("import os, shutil, sys; sys.path.insert(0, sys.argv[1]); from factorylib import common; common.WINDOWS = True; "
+        "os.environ.pop('FACTORY_SHELL', None); args, shell = common.shell_command('echo $(cat ' + sys.argv[2] + ')'); "
+        "print(shell, os.path.basename(args[0])); print(common.run('echo $(cat ' + sys.argv[2] + ')').stdout.strip())")
+r = subprocess.run([sys.executable, "-c", code, str(KIT / "lib"), str(probe)], capture_output=True, text=True, env=e.env)
+check("on Windows commands go through bash, so $(cat file) is expanded", r.stdout.split("\n")[:2] == ["False bash", "expanded-prompt"], r.stdout + r.stderr)
+r = e.factory("runners")
+check("factory runners names the shell", "Commands run through: /bin/sh" in r.stdout, r.stdout[:300])
+e.set_conf({"acceptance": "auto", "runner_acceptance": "broken"})
+r = e.factory("go", "qauto", "--prompt", TASK)
+check("acceptance auto: a broken author warns loudly and the delivery goes on", r.returncode == 0
+      and "WARNING: the acceptance author failed" in r.stdout, r.stdout[-1500:] + r.stderr)
+body = next((c for c in e.gh_calls() if "pr create" in c and "qauto" in c), "")
+bodies = sorted((e.project / ".factory" / "runs" / "qauto").glob("*-pr-body.md"))
+check("the PR says the sealed suite is NOT AVAILABLE", bodies and "**NOT AVAILABLE**" in bodies[-1].read_text(), body)
+e.set_conf({"acceptance": "on"})
+r = e.factory("go", "qon", "--prompt", TASK, "--quiet")
+check("acceptance on: a broken author stops the delivery", r.returncode != 0 and e.feature_state("qon")["status"] == "acceptance-failed",
+      r.stdout + r.stderr)
+check("no PR was opened for it", not any("feat/qon" in c and "pr create" in c for c in e.gh_calls()))
+e.set_conf({"runner_acceptance": "fake"})
+r = e.factory("go", "qon", "--quiet")
+check("once the runner works, go resumes and writes the suite", r.returncode == 0 and (acc_store(e) / "qon" / "meta.json").exists()
+      and json.loads((acc_store(e) / "qon" / "meta.json").read_text())["status"] in ("active", "merged"), r.stdout + r.stderr)
+e.cleanup()
+
+scenario("RR. setup that touches tracked files, precise planning errors, broken worktrees cost no attempt")
+e = Env("rr", {"plan": "auto", "setup": "echo '<!-- touched by setup -->' >> AGENTS.md"})
+r = e.factory("go", "rsetup", "--prompt", "add rsetup")
+check("a setup that rewrites a tracked file does not fail planning", r.returncode == 0, r.stdout[-1200:] + r.stderr)
+check("it is restored with a warning that names the file", "WARNING: setup" in r.stdout and "AGENTS.md" in r.stdout
+      and "npm ci" in r.stdout, r.stdout[:1500])
+check("the touched file never reaches the remote", "touched by setup" not in e.git("show", "dev:AGENTS.md", cwd=e.remote).stdout)
+check("telemetry records the restore", any(x["kind"] == "setup" and x["feature"] == "rsetup" for x in e.runs()))
+e.set_conf({"setup": ""})
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write("plan-nocommit = sh -c 'mkdir -p odd/tasks; echo plan > odd/tasks/$(basename $PWD).md; "
+                 "echo PLAN_SIZE: small; echo PLAN_RISK: low' {prompt_file}\n"
+                 "plan-none = sh -c 'echo nothing' {prompt_file}\n"
+                 f"plan-junk = sh -c 'sh {FAKES}/fake_impl.sh \"$1\"; echo junk > junk.txt' sh {{prompt_file}}\n")
+e.set_conf({"runner_plan": "plan-nocommit"})
+r = e.factory("go", "rnocommit", "--prompt", "add rnocommit", "--quiet")
+check("planning error says the plan was not committed", r.returncode != 0 and "was written but not committed"
+      in e.feature_state("rnocommit")["note"], e.feature_state("rnocommit").get("note"))
+e.set_conf({"runner_plan": "plan-none"})
+r = e.factory("go", "rnone", "--prompt", "add rnone", "--quiet")
+check("planning error says the plan was never written", "did not write odd/tasks/rnone.md" in e.feature_state("rnone")["note"],
+      e.feature_state("rnone").get("note"))
+e.set_conf({"runner_plan": "plan-junk"})
+r = e.factory("go", "rjunk", "--prompt", "add rjunk", "--quiet")
+check("leftovers outside the plan are discarded, the delivery goes on", r.returncode == 0
+      and "junk.txt" not in e.remote_files("dev"), r.stdout + r.stderr)
+e.set_conf({"runner_plan": "fake", "plan": "off"})
+r = e.factory("feature", "rbroken")
+wt = Path(e.feature_state("rbroken")["worktree"])
+e.git("checkout", "-q", "--detach", cwd=wt)
+before = len([x for x in e.runs() if x["kind"] == "implement"])
+r = e.factory("run", "rbroken", "--prompt", "add rbroken", "--quiet")
+state = e.feature_state("rbroken")
+check("a broken worktree stops before the agent runs", r.returncode != 0 and state["status"] == "worktree-broken"
+      and "detached" in state["note"] and len([x for x in e.runs() if x["kind"] == "implement"]) == before, str(state))
+e.cleanup()
+
+scenario("SS. a runner out of quota is runner-unavailable, never needs-human, and go resumes where it stopped")
+e = Env("ss", {"plan": "off"})
+with (e.project / ".factory" / "runners.conf").open("a") as handle:
+    handle.write(f"quota = sh {FAKES}/fake_quota.sh {{prompt_file}}\n")
+e.set_conf({"runner_review": "quota"})
+r = e.factory("go", "squota", "--prompt", "add squota", "--quiet", env={"FAKE_QUOTA_RC": "0"})
+state = e.feature_state("squota")
+check("review out of quota: runner-unavailable, not needs-human", r.returncode != 0 and state["status"] == "runner-unavailable"
+      and "5-hour limit" in state["note"] and "factory go squota" in state["note"], str(state.get("note")))
+check("no PR was opened as if it had been reviewed", not any("pr create" in c and "feat/squota" in c for c in e.gh_calls()))
+impl_before = len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "squota"])
+e.set_conf({"runner_review": "fake-review"})
+r = e.factory("go", "squota", "--quiet")
+check("go resumes at the review, without implementing again", r.returncode == 0 and impl_before == 1
+      and len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "squota"]) == 1, r.stdout + r.stderr)
+check("and opens the PR once reviewed", any("pr create" in c and "feat/squota" in c for c in e.gh_calls()))
+e.set_conf({"verify_agent": "on", "runner_verify": "quota", "verify_start": "npm run dev"})
+r = e.factory("go", "sverify", "--prompt", "add sverify", "--quiet")
+check("verifier out of quota: runner-unavailable, not fed back to the implementer", e.feature_state("sverify")["status"] == "runner-unavailable"
+      and len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "sverify"]) == 1, e.feature_state("sverify").get("note"))
+e.set_conf({"verify_agent": "off", "runner_score": "quota", "scoring": "on"})
+r = e.factory("go", "sscore", "--prompt", "add sscore", "--quiet")
+scores = [x for x in e.runs() if x["kind"] == "score" and x["feature"] == "sscore"]
+check("scorer out of quota: recorded as unavailable, the next scorers are not called", len(scores) == 1
+      and scores[0].get("unavailable") and "5-hour" in scores[0]["unavailable"], str(scores))
+e.set_conf({"runner_score": "fake-score", "plan": "auto", "runner_plan": "quota"})
+r = e.factory("go", "splan", "--prompt", "add splan", "--quiet")
+check("planner out of quota: runner-unavailable", e.feature_state("splan")["status"] == "runner-unavailable", e.feature_state("splan").get("note"))
+e.set_conf({"plan": "off", "acceptance": "auto", "runner_acceptance": "quota"})
+r = e.factory("go", "sacc", "--prompt", TASK, "--quiet")
+check("acceptance author out of quota: runner-unavailable, suite marked unavailable", e.feature_state("sacc")["status"] == "runner-unavailable"
+      and json.loads((acc_store(e) / "sacc" / "meta.json").read_text())["status"] == "unavailable", e.feature_state("sacc").get("note"))
+e.set_conf({"runner_acceptance": "fake"})
+r = e.factory("go", "sacc", "--quiet")
+check("and go writes the suite once the runner is back", r.returncode == 0
+      and json.loads((acc_store(e) / "sacc" / "meta.json").read_text())["status"] in ("active", "merged"), r.stdout + r.stderr)
+e.set_conf({"acceptance": "off", "runner_review": "quota"})
+for name in ("sq1", "sq2"):
+    e.factory("queue", "add", name, "--prompt", f"add {name}")
+r = e.factory("queue", "run", env={"FAKE_QUOTA_RC": "0"})
+items = {i["feature"]: i for i in (json.loads(p.read_text()) for p in (e.project / ".factory" / "queue").glob("*.json"))}
+check("queue stops starting items once a runner is unavailable", "a runner is unavailable" in r.stdout
+      and items["sq1"]["status"] == "blocked" and items["sq2"]["status"] == "queued", r.stdout + str({k: v["status"] for k, v in items.items()}))
+e.cleanup()
+
+scenario("TT. the queue follows the features; ship resolves conflicts with work merged outside the delivery")
+
+
+def queue_items(env):
+    return {i["feature"]: i for i in (json.loads(p.read_text()) for p in (env.project / ".factory" / "queue").glob("*.json"))}
+
+
+e = Env("tt", {"plan": "auto"}, {"FAKE_PLAN_SIZE": "medium"})
+for name in ("tqa", "tqb", "tqc"):
+    e.factory("queue", "add", name, "--prompt", f"add {name}")
+r = e.factory("go", "tqc", "--prompt", "add tqc", "--quiet", env={"FAKE_PLAN_SIZE": "small"})
+check("a queued feature delivered by hand", r.returncode == 0, r.stdout + r.stderr)
+check("its queue item is done at once", queue_items(e)["tqc"]["status"] == "done", str(queue_items(e)["tqc"]))
+r = e.factory("queue", "run")
+items = queue_items(e)
+check("queue run: medium plans wait for approval", items["tqa"]["status"] == "blocked" and items["tqb"]["status"] == "blocked", r.stdout)
+check("the hand-delivered feature was not delivered again", len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "tqc"]) == 1)
+r = e.factory("approve", "tqa", "--run", "--quiet")
+check("approve --run delivers and the item is done", r.returncode == 0 and queue_items(e)["tqa"]["status"] == "done", str(queue_items(e)["tqa"]))
+e.factory("approve", "tqb")
+check("approve without --run puts the item back in the queue", queue_items(e)["tqb"]["status"] == "queued", str(queue_items(e)["tqb"]))
+r = e.factory("queue", "run")
+check("and the next queue run delivers it", queue_items(e)["tqb"]["status"] == "done", r.stdout)
+e.cleanup()
+
+e = Env("tt2", {"max_review_cycles": "1"}, {"FAKE_SHARED": "1"})
+r = e.factory("go", "tua", "--prompt", "x", "--no-merge", "--quiet")
+check("first feature: PR open, waiting for a human", r.returncode == 0 and e.feature_state("tua")["status"] == "pr-open", r.stdout + r.stderr)
+r = e.factory("go", "tub", "--prompt", "x", "--quiet")
+check("a second feature touching the same file merges first", r.returncode == 0 and e.feature_state("tub")["status"] == "merged")
+impl = len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "tua"])
+r = e.factory("ship", "tua")
+check("ship resolves the conflict instead of stopping", r.returncode == 0 and e.feature_state("tua")["status"] == "merged", r.stdout[-1500:] + r.stderr)
+check("through one fix run", len([x for x in e.runs() if x["kind"] == "implement" and x["feature"] == "tua"]) == impl + 1
+      and len([x for x in e.runs() if x["kind"] == "conflict" and x["feature"] == "tua"]) == 1)
+shared = e.git("show", "dev:shared.txt", cwd=e.remote).stdout
+check("both changes kept, no markers", "tua" in shared and "tub" in shared and "<<<<" not in shared, shared)
+e.factory("go", "tuc", "--prompt", "x", "--no-merge", "--quiet")
+e.factory("go", "tud", "--prompt", "x", "--quiet")
+r = e.factory("ship", "tuc", "--no-resolve")
+check("ship --no-resolve still stops at the conflict", e.feature_state("tuc")["status"] == "blocked-conflict", r.stdout + r.stderr)
+e.cleanup()
+
+scenario("UU. PR titles name the story; settled questions do not block a backlog")
+e = Env("uu")
+e.factory("queue", "add", "Coaches log in", "--prompt", "Epic E2: Coaching\nCoaches manage athletes.\n\nUser story S2: log in")
+e.factory("go", "uplain", "--prompt", "add uplain", "--quiet")
+e.factory("queue", "run")
+titles = [p["title"] for p in json.loads((e.gh_dir / "prs.json").read_text())]
+check("a story PR is titled by its story, not its epic", "feat(coaches-log-in): Coaches log in" in titles
+      and not any(t.startswith("feat: Epic") for t in titles), str(titles))
+check("an ad hoc delivery keeps its prompt as title", "feat: add uplain" in titles, str(titles))
+backlog_text = """# Backlog
+
+A task manager.
+
+## E1 Tasks
+Manage tasks.
+
+### S1 create-task: Create a task | size S | risk low | after: -
+As a user, I want to add a task.
+Acceptance:
+- the task appears
+
+## Open questions
+- [x] Storage: localStorage, no backend
+- Settled: one list only
+- ~~Dark theme?~~ yes, S5
+
+## Settled questions
+- Language: JavaScript
+
+## Notes
+- Keep the bundle small
+"""
+code = ("import sys, json; sys.path.insert(0, sys.argv[1]); from factorylib.backlog import parse; "
+        "r = parse(sys.stdin.read()); print(json.dumps({'q': r['questions'], 'e': r['errors'], 'n': len(r['stories'])}))")
+out = json.loads(subprocess.run([sys.executable, "-c", code, str(KIT / "lib")], input=backlog_text, capture_output=True, text=True).stdout)
+check("settled questions and extra sections do not block approval", out == {"q": [], "e": [], "n": 1}, str(out))
+out = json.loads(subprocess.run([sys.executable, "-c", code, str(KIT / "lib")], input=backlog_text.replace("- Settled: one list only",
+      "- Which colour for done tasks?"), capture_output=True, text=True).stdout)
+check("a real open question still blocks", out["q"] == ["Which colour for done tasks?"], str(out))
+e.cleanup()
+
+scenario("VV. edge cases: a runner given per call, test output that looks like an HTTP error")
+code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from factorylib import work, common
+conf = {"runner_implement": "claude", "model_implement": "claude-opus-5-5"}
+out = {
+  "given_pi": work.resolve(sys.argv[2], conf, "implement", runner="pi")[1],
+  "configured": work.resolve(sys.argv[2], conf, "implement")[1],
+  "quota": common.unavailable("work\\nYou've hit your 5-hour limit - resets 2:50pm"),
+  "api": common.unavailable("API Error: 429 rate_limit_error"),
+  "test_output": common.unavailable("FAIL login.test.js\\n  expected status 401 to equal 200\\n  returns 401 for a bad password\\n1 failed"),
+}
+print(json.dumps(out))
+"""
+e = Env("vv")
+r = subprocess.run([sys.executable, "-c", code, str(KIT / "lib"), str(e.project)], capture_output=True, text=True, env=e.env)
+out = json.loads(r.stdout or "{}")
+check("--runner pi never receives the project's Claude model", out.get("given_pi") == "" and out.get("configured") == "claude-opus-5-5", str(out) + r.stderr)
+check("quota and API errors are recognised", out.get("quota") and out.get("api"), str(out))
+check("test output with 401 is not mistaken for an unavailable runner", out.get("test_output") == "", str(out))
 e.cleanup()
 
 print(f"\n{len(passed)} passed, {len(failed)} failed")
