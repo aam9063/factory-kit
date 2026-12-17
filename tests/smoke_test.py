@@ -1160,6 +1160,29 @@ out = json.loads(subprocess.run([sys.executable, "-c", code, str(KIT / "lib")], 
 check("a real open question still blocks", out["q"] == ["Which colour for done tasks?"], str(out))
 e.cleanup()
 
+scenario("VV. edge cases: a runner given per call, test output that looks like an HTTP error")
+code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from factorylib import work, common
+conf = {"runner_implement": "claude", "model_implement": "claude-opus-5-5"}
+out = {
+  "given_pi": work.resolve(sys.argv[2], conf, "implement", runner="pi")[1],
+  "configured": work.resolve(sys.argv[2], conf, "implement")[1],
+  "quota": common.unavailable("work\\nYou've hit your 5-hour limit - resets 2:50pm"),
+  "api": common.unavailable("API Error: 429 rate_limit_error"),
+  "test_output": common.unavailable("FAIL login.test.js\\n  expected status 401 to equal 200\\n  returns 401 for a bad password\\n1 failed"),
+}
+print(json.dumps(out))
+"""
+e = Env("vv")
+r = subprocess.run([sys.executable, "-c", code, str(KIT / "lib"), str(e.project)], capture_output=True, text=True, env=e.env)
+out = json.loads(r.stdout or "{}")
+check("--runner pi never receives the project's Claude model", out.get("given_pi") == "" and out.get("configured") == "claude-opus-5-5", str(out) + r.stderr)
+check("quota and API errors are recognised", out.get("quota") and out.get("api"), str(out))
+check("test output with 401 is not mistaken for an unavailable runner", out.get("test_output") == "", str(out))
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))

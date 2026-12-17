@@ -157,7 +157,8 @@ TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 UNAVAILABLE_RE = re.compile(
     r"hit your [\w\s-]{0,30}limit|usage limit|rate[ -]?limit|quota (?:exceeded|reached)|exceeded your (?:current )?quota"
     r"|insufficient (?:credit|balance|quota)|credit balance is too low|\boverloaded\b|not logged in|please run /?login"
-    r"|invalid api key|authentication (?:failed|error)|\bunauthori[sz]ed\b|\b(?:401|429|529)\b", re.I)
+    r"|invalid api key|authentication (?:failed|error)|(?:api error|http)\W{0,3}(?:code\W{0,3})?(?:401|429|529)\b",
+    re.I)
 
 
 def unavailable(text):
@@ -165,7 +166,8 @@ def unavailable(text):
 
     Only meaningful when the role did not produce its expected answer: a working agent may well mention rate limits
     in its normal output."""
-    for line in reversed((text or "").strip().splitlines()[-30:]):
+    lines = [l for l in (text or "").strip().splitlines() if l.strip()]
+    for line in reversed(lines[-8:]):  # a CLI that gives up says so at the end
         if UNAVAILABLE_RE.search(line):
             return line.strip()[:300]
     return ""

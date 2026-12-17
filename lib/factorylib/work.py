@@ -310,10 +310,13 @@ def resolve(root, conf, role, runner=None, model=None, base=None):
     if fallback:
         given_runner, given_model = base or (None, None)
         parent = resolve(root, conf, fallback, given_runner, given_model)
-    chosen = runner or cv(conf, runner_key) or (parent[0] if parent else "")
+    configured = cv(conf, runner_key) or (parent[0] if parent else "")
+    chosen = runner or configured
     if model:
         return chosen, ("" if model == "default" else model), "given"
-    value = conf.get(model_key, "").strip()
+    # model_<role> belongs to the configured runner: a runner given for this call (--runner, a queue item) on another
+    # tool must not receive it
+    value = conf.get(model_key, "").strip() if chosen == configured else ""
     if value == "default":
         return chosen, "", "tool default"
     if value:

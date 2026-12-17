@@ -606,7 +606,7 @@ factory-kit/
 ├── prompts/onboarding.md     prompt for an agent to fill in a project's config
 ├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
 ├── runtimes.yaml             your policy in words (not read by the CLI; models.conf is)
-├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (274 checks)
+├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (277 checks)
 ├── docs/                     step-by-step guides
 └── VERSION
 ```
