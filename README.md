@@ -11,9 +11,13 @@ feature, on any runtime (Claude Code, Codex, OpenCode, Pi). This kit adds everyt
 - **Automation:** headless agents in isolated git worktrees, deterministic gates, sealed acceptance checks the
   implementer never sees, runtime verification, a reviewer from a different model, RDD risk checks, pull requests,
   automatic fixes for CI failures and merge conflicts, and merges into `dev`.
+- **One model per role:** Opus plans, Sonnet implements, Haiku reviews, verifies, scores and fixes conflicts by
+  default (`models.conf`), or any mix with Pi and NaN models. `factory runners` shows who does what.
 - **Coordination:** a shared board, so features running in parallel see what the others change and learn.
 - **Measurement and trust:** budgets, scorers that grade every delivery, statistics, and a trust gate: the factory
   only merges on its own once the numbers say it deserves to.
+- **Benchmarks:** `factory bench` replays your past deliveries under several model configurations and tells you,
+  with your own tasks, which implementer solves more and which reviewer lets fewer bugs through.
 - **Self-improvement:** `factory improve` turns repeated failures into a pull request, on the kit or on the project.
 
 **One rule is never automated: merging `dev` into `main` is always yours.**
@@ -383,6 +387,9 @@ flowchart LR
     D["Deliveries"] --> T[("Telemetry<br/>project + ~/.factory")]
     CP["Your own sessions:<br/>Claude Code, Codex, OpenCode,<br/>Pi, Grok Build, Copilot"] -- "factory import all" --> T
     T --> SC["Scorers<br/>efficiency, test-quality"]
+    D -- "factory bench" --> BN["Benchmarks<br/>replay past deliveries<br/>per model configuration"]
+    BN -- "which model for which role" --> MC["models.conf<br/>factory.project.conf"]
+    MC --> D
     SC --> T
     T --> ST["factory stats<br/>minutes and cost per merged PR,<br/>first-pass rate, pass rates"]
     T --> TG{"Trust gate"}
@@ -493,6 +500,11 @@ factory version
 Requires Python 3 (standard library only), git, and for automation the GitHub CLI (`gh`). Gentle AI and your agent
 runtimes are assumed to be installed and logged in already.
 
+**Windows.** Install Git for Windows and run the factory from Git Bash. The commands in `runners.conf` and the gates
+are POSIX shell, so the factory runs them through Git Bash's bash (or `FACTORY_SHELL`); `factory check` fails if it
+finds none. The CLI switches itself to Python's UTF-8 mode, so agent output with any character is safe. Use a
+`setup` that does not rewrite tracked files (`npm ci`, not `npm install`).
+
 ## Quick use
 
 ```bash
@@ -594,7 +606,7 @@ factory-kit/
 ├── prompts/onboarding.md     prompt for an agent to fill in a project's config
 ├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
 ├── runtimes.yaml             your policy in words (not read by the CLI; models.conf is)
-├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (231 checks)
+├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (274 checks)
 ├── docs/                     step-by-step guides
 └── VERSION
 ```

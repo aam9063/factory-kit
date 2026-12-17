@@ -41,3 +41,9 @@ Also: the kit (`bin/factory`) was tested locally with a new and an existing proj
 
 - Whether your `claude` version accepts the full model IDs in `models.conf` (`claude-opus-5-5`, `claude-sonnet-5-5`,
   `claude-haiku-5-5`) with `--model`. If not, use the aliases (`opus`, `sonnet`, `haiku`) in `~/.factory/models.conf`.
+- The Windows path (Git Bash for the runners, UTF-8 mode, `taskkill` on timeouts) is tested by simulating Windows
+  on Linux, not on a Windows machine. The next real run on Windows confirms it: `factory runners` must print Git
+  Bash's bash, and `factory check` must not fail on the shell.
+- The phrases that mark a runner as unavailable (quota, rate limit, login) are matched on the CLI's output. If a CLI
+  words its quota message differently, the stage ends as before (needs-human or failed): add the phrase to
+  `UNAVAILABLE_RE` in `lib/factorylib/common.py`.
