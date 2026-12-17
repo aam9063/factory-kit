@@ -29,7 +29,8 @@ factory approve my-feature --run     # commits your edits to the plan and delive
 ```
 
 Without `--run`, `factory go my-feature` later continues from the approved plan. The planner never runs twice for
-the same delivery. `model_plan` lets you plan with a stronger model than you implement with.
+the same delivery. `runner_plan` and `model_plan` let you plan with a stronger model than you implement with (by default Claude Opus,
+see `models.conf`).
 
 Why: reviewing 30 lines of plan is cheaper than reviewing 1000 lines of code that went the wrong way.
 

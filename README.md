@@ -275,13 +275,24 @@ sequenceDiagram
 
 | Role | Config keys | Typical choice |
 |---|---|---|
-| Planner | `runner_implement`, `model_plan` | a strong model, it runs once per feature |
-| Plan reviewer | `runner_review`, `model_review` | only with `plan_approval = agent` |
-| Acceptance author | `runner_acceptance`, `model_acceptance` | a different model family than the implementer |
-| Implementer | `runner_implement`, `model_implement` | your main coding model |
-| Verifier | `runner_verify`, `model_verify` | read-only, can run the app |
-| Reviewer | `runner_review`, `model_review` | a different model family than the implementer |
-| Scorers | `runner_score`, `model_score` | cheap, also from a different family |
+| Role | Config keys | Default with Claude (`models.conf`) | Typical choice |
+|---|---|---|---|
+| Orchestrator (brief to backlog) | `runner_orchestrate`, `model_orchestrate` | Opus | the strongest model, runs once per brief |
+| Planner | `runner_plan`, `model_plan` | Opus | a strong model, it runs once per feature |
+| Implementer | `runner_implement`, `model_implement` | Sonnet | your main coding model (Sonnet, or DeepSeek on Pi) |
+| Quick fixes (conflicts, red CI) | `runner_fix`, `model_fix` | Haiku | cheap and fast (Haiku, or GLM on Pi) |
+| Acceptance author | `runner_acceptance`, `model_acceptance` | Sonnet | a different model family than the implementer |
+| Verifier | `runner_verify`, `model_verify` | Haiku | read-only, can run the app |
+| Reviewer (and plan reviewer) | `runner_review`, `model_review` | Haiku | a different family than the implementer (Haiku, or GLM on Pi) |
+| High-risk reviewer | `runner_review`, `model_review_high` | Sonnet | stronger than the normal reviewer |
+| Scorers | `runner_score`, `model_score` | Haiku | cheap, also from a different family |
+
+**How a role gets its model.** First `model_<role>` in `factory.project.conf`; then `models.conf` (kit defaults
+per role and tool, overridable in `~/.factory/models.conf` or `.factory/models.conf`); then the model of the role
+it falls back to, only when both run the same tool; otherwise the tool's own default. A Claude role never ends on
+`claude -p`'s own default (Opus) by accident: `factory check` warns if one would, and `model_<role> = default`
+asks for it on purpose. `factory runners` prints the table of what every role resolves to, and telemetry records
+the model each call really used.
 
 `runners.conf` says how to call each CLI headless (`claude -p`, `pi -p`, `codex exec`). Override it in
 `~/.factory/runners.conf` or per project in `.factory/runners.conf`. `factory runners` shows the resolved commands.
@@ -568,6 +579,7 @@ factory-kit/
 │   ├── agents.py             imports usage from Claude Code, Codex, OpenCode, Pi and Grok Build session logs
 │   └── copilot.py            imports GitHub Copilot OpenTelemetry files into the telemetry
 ├── runners.conf              how to call each agent CLI headless
+├── models.conf               default model per role and tool (Opus plans, Sonnet implements, Haiku reviews)
 ├── scorers/                  rubrics that grade each delivery (efficiency, test-quality)
 ├── template/
 │   ├── core.md               shared rules (synced into every project)
@@ -581,8 +593,8 @@ factory-kit/
 │   └── odd/tasks/            ODD creates one document per feature here
 ├── prompts/onboarding.md     prompt for an agent to fill in a project's config
 ├── skills/eval-skills.md     eval playbook (only when creating or editing skills)
-├── runtimes.yaml             which runtime and model you use for what
-├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (213 checks)
+├── runtimes.yaml             your policy in words (not read by the CLI; models.conf is)
+├── tests/smoke_test.py       end-to-end test with fake agents and a fake gh (231 checks)
 ├── docs/                     step-by-step guides
 └── VERSION
 ```

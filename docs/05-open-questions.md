@@ -36,3 +36,8 @@ Also: the kit (`bin/factory`) was tested locally with a new and an existing proj
   The `pi-review` runner depends on it; the bench undoes reviewer changes anyway, normal reviews do not.
 - The exact model names NaN exposes for GLM 5.3 Flash and DeepSeek V4 Flash (NaN's docs or Pi's model selector).
 - How long a real benchmark trial takes and costs per configuration. Start with `--dry-run` and one trial per cell.
+
+## Added in 0.11.0
+
+- Whether your `claude` version accepts the full model IDs in `models.conf` (`claude-opus-5-5`, `claude-sonnet-5-5`,
+  `claude-haiku-5-5`) with `--model`. If not, use the aliases (`opus`, `sonnet`, `haiku`) in `~/.factory/models.conf`.
