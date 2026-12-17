@@ -481,7 +481,121 @@ def cmd_run(root, conf, args):
         set_sink(None)
         header["finished"] = now()
         write_json(out / "results.json", header)
-    print(f"Results: {out / 'results.json'}")
+        (out / "report.md").write_text(render_report(header, out.name))
+    print("\n" + (out / "report.md").read_text())
+    print(f"Results: {out}")
+    return 0
+
+
+# ---------------------------------------------------------------- report
+
+def _pct(part, whole):
+    return f"{part / whole:.0%}" if whole else "-"
+
+
+def _mean(values, pattern="{:.1f}"):
+    values = [v for v in values if isinstance(v, (int, float))]
+    return pattern.format(sum(values) / len(values)) if values else "-"
+
+
+def _cost(values):
+    values = [v for v in values if isinstance(v, (int, float))]
+    return f"${sum(values):.2f}" if values else "-"
+
+
+def render_report(data, run_id):
+    trials = data.get("trials", [])
+    configs = list(data.get("configs", {}))
+    reviewers = list(data.get("reviewers", {}))
+    scorers = sorted({name for t in trials for name in (t.get("scores") or {})})
+    lines = [f"# Bench: {data['suite']} (run {run_id})", ""]
+    if data.get("description"):
+        lines += [data["description"], ""]
+    lines += [f"Plan: {data.get('plan')}. Trials per task and configuration: {data.get('trials_per')}. "
+              f"Tasks: {len(data.get('tasks', {}))}. Started {data.get('started')}, finished {data.get('finished', '-')}.", ""]
+    if data.get("stopped"):
+        lines += [f"Stopped early: {data['stopped']}.", ""]
+    lines += ["Configurations:", ""]
+    for name, overrides in data.get("configs", {}).items():
+        lines.append(f"- {name}: " + (", ".join(f"{k}={v}" for k, v in overrides.items()) or "project defaults"))
+    lines += ["", "## Implementers", "",
+              "Solved means the gates and the sealed acceptance suite pass. Cost and tokens only where the runner reports them.", ""]
+    head = ["Config", "Solved", "First try", "Mean attempts", "Agent min (mean)", "Cost", "Tokens"] + scorers
+    lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    errors = 0
+    for name in configs:
+        rows = [t for t in trials if t["config"] == name]
+        valid = [t for t in rows if t.get("status") != "error"]
+        errors += len(rows) - len(valid)
+        solved = [t for t in valid if t.get("solved")]
+        first = [t for t in solved if t.get("attempts") == 1]
+        tokens = [t.get("tokens") for t in valid if isinstance(t.get("tokens"), (int, float))]
+        cells = [name, f"{len(solved)}/{len(valid)} ({_pct(len(solved), len(valid))})", f"{len(first)}/{len(valid)}",
+                 _mean([t.get("attempts") for t in valid]), _mean([t.get("minutes") for t in valid]),
+                 _cost([t.get("cost") for t in valid]), str(sum(tokens)) if tokens else "-"]
+        cells += [_mean([(t.get("scores") or {}).get(sc) for t in valid], "{:.2f}") for sc in scorers]
+        lines.append("| " + " | ".join(cells) + " |")
+    if errors:
+        lines += ["", f"{errors} trial(s) failed for infrastructure reasons (worktree or setup) and are not counted. "
+                      "See results.json."]
+    if reviewers:
+        lines += ["", "## Reviewers", "",
+                  "Ground truth: the sealed acceptance suite. A false approval is a PASS on a trial that does not solve "
+                  "the task; a false rejection is a FAIL on one that does.", ""]
+        head = ["Reviewer", "Reviewed", "Agreement", "False approvals", "False rejections", "No verdict",
+                "Changed code", "Min (mean)", "Cost"]
+        lines += ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+        for name in reviewers:
+            pairs = [(t, rv) for t in trials for rv in t.get("reviews", []) if rv["reviewer"] == name]
+            judged = [(t, rv) for t, rv in pairs if rv.get("agree") is not None]
+            agree = [1 for _, rv in judged if rv["agree"]]
+            false_ok = [1 for t, rv in judged if rv["verdict"] == "PASS" and not t.get("solved")]
+            false_no = [1 for t, rv in judged if rv["verdict"] == "FAIL" and t.get("solved")]
+            cells = [name, str(len(pairs)), _pct(len(agree), len(judged)), str(len(false_ok)), str(len(false_no)),
+                     str(len(pairs) - len(judged)), str(sum(1 for _, rv in pairs if rv.get("tampered"))),
+                     _mean([rv.get("minutes") for _, rv in pairs], "{:.2f}"), _cost([rv.get("cost") for _, rv in pairs])]
+            lines.append("| " + " | ".join(cells) + " |")
+    lines += ["", "## Per task", "", "| Task | " + " | ".join(configs) + " |", "|" + "---|" * (len(configs) + 1)]
+    for task in data.get("tasks", {}):
+        cells = [task]
+        for name in configs:
+            rows = [t for t in trials if t["task"] == task and t["config"] == name]
+            if not rows:
+                cells.append("not run")
+                continue
+            parts = []
+            for t in rows:
+                if t.get("status") == "error":
+                    parts.append("error")
+                else:
+                    parts.append(("solved" if t.get("solved") else "not solved") + f", {t.get('attempts', 0)} att")
+            cells.append("; ".join(parts))
+        lines.append("| " + " | ".join(cells) + " |")
+    count = len(data.get("tasks", {})) * (data.get("trials_per") or 1)
+    lines += ["", f"Read with care: each configuration ran {count} trial(s). A difference of one or two tasks is noise; "
+                  "add tasks or trials before changing the factory's defaults on it.", ""]
+    return "\n".join(lines)
+
+
+def run_folders(root, name):
+    base = results_root(root, name)
+    return sorted((p for p in base.iterdir() if (p / "results.json").exists()), key=lambda p: p.name) if base.exists() else []
+
+
+def cmd_report(root, conf, args):
+    folders = run_folders(root, args.suite)
+    if not folders:
+        raise FactoryError(f"no results for suite '{args.suite}'. Run it with: factory bench run {args.suite}")
+    if args.run_id:
+        chosen = [p for p in folders if p.name == args.run_id]
+        if not chosen:
+            raise FactoryError(f"no run '{args.run_id}' for suite '{args.suite}'. Runs: {', '.join(p.name for p in folders)}")
+        folder = chosen[0]
+    else:
+        folder = folders[-1]
+    text = render_report(read_json(folder / "results.json"), folder.name)
+    (folder / "report.md").write_text(text)
+    print(text)
     return 0
 
 
@@ -534,7 +648,7 @@ def cmd_add(root, conf, args):
     return 0
 
 
-ACTIONS = {"candidates": cmd_candidates, "new": cmd_new, "add": cmd_add, "run": cmd_run}
+ACTIONS = {"candidates": cmd_candidates, "new": cmd_new, "add": cmd_add, "run": cmd_run, "report": cmd_report}
 
 
 def cmd_bench(args):

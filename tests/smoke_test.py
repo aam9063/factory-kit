@@ -864,6 +864,31 @@ e.set_conf({"bench_max_minutes": "120"})
 r = e.factory("bench", "run", "impl", "--config", "nope")
 check("unknown --config is rejected", r.returncode != 0 and "nope" in r.stderr, r.stdout + r.stderr)
 
+scenario("NN. bench report and scoring")
+first_run = runs_found[-1].parent
+report_md = (first_run / "report.md").read_text() if (first_run / "report.md").exists() else ""
+check("bench run writes report.md", report_md.startswith("# Bench: impl"), report_md[:300])
+r = e.factory("bench", "report", "impl", "--run", first_run.name)
+rows = {l.split("|")[1].strip(): [c.strip() for c in l.split("|")[2:-1]] for l in r.stdout.splitlines() if l.startswith("| ")}
+check("implementer table: good 2/2 on the first try, lazy 0/2", rows.get("good", [""])[0].startswith("2/2")
+      and rows.get("good", ["", ""])[1] == "2/2" and rows.get("lazy", [""])[0].startswith("0/2"), r.stdout)
+check("reviewer table: the approver agrees half the time with two false approvals",
+      rows.get("yes", [""])[:4] == ["4", "50%", "2", "0"], r.stdout)
+check("reviewer table: the tamperer is flagged", rows.get("tamper", [""] * 6)[5] == "4", r.stdout)
+check("per-task table names every cell", "| kilo |" in r.stdout and "| kappa |" in r.stdout and "not solved" in r.stdout, r.stdout)
+r = e.factory("bench", "report", "impl")
+check("report defaults to the latest run", r.returncode == 0 and "| slow |" in r.stdout and "Stopped early" in r.stdout, r.stdout)
+runs_before = len(e.runs())
+r = e.factory("bench", "run", "impl", "--config", "good", "--score", "--quiet", env={"FAKE_EFF": "mostly_efficient"})
+scored = json.loads(sorted(bench_home.glob("*/impl/*/results.json"))[-1].read_text())
+check("--score grades every trial into the bench results", r.returncode == 0 and all(
+    t.get("scores", {}).get("efficiency") == 0.8 and "test-quality" in t.get("scores", {}) for t in scored["trials"]), json.dumps(scored["trials"])[:800])
+check("report shows the scorer columns", "efficiency" in r.stdout and "0.80" in r.stdout, r.stdout[-1500:])
+check("scoring stays out of project telemetry", len(e.runs()) == runs_before)
+r = e.factory("bench", "report", "nosuite")
+check("report on an unknown suite fails clearly", r.returncode != 0 and "nosuite" in r.stderr, r.stderr)
+e.cleanup()
+
 print(f"\n{len(passed)} passed, {len(failed)} failed")
 if failed:
     print("Failed: " + "; ".join(failed))
